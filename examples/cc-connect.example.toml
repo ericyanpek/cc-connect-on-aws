@@ -33,11 +33,15 @@ provider = "bedrock"
 [[projects.agent.providers]]
 name = "bedrock"
 model = "us.anthropic.claude-opus-5-5"
-env = { CLAUDE_CODE_USE_BEDROCK = "1" }
+env = { CLAUDE_CODE_USE_BEDROCK = "1", ANTHROPIC_SMALL_FAST_MODEL = "us.anthropic.claude-haiku-4-5-20251001-v1:0" }
 
 [[projects.agent.providers.models]]
 model = "us.anthropic.claude-opus-5-5"
 alias = "opus55"
+
+[[projects.agent.providers.models]]
+model = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+alias = "haiku45"
 
 [[projects.platforms]]
 type = "feishu"
@@ -65,16 +69,20 @@ mode = "auto-edit"
 backend = "app_server"
 app_server_url = "stdio"
 reasoning_effort = "medium"
-provider = "bedrock-mantle"
+provider = "amazon-bedrock-runtime"
 codex_home = "/var/lib/cc-connect/.cc-connect/agents/codex"
 
 [[projects.agent.providers]]
-name = "bedrock-mantle"
-model = "openai.gpt-6.1-sol"
+name = "amazon-bedrock-runtime"
+model = "global.openai.gpt-6.2-sol"
 
 [[projects.agent.providers.models]]
-model = "openai.gpt-6.1-sol"
-alias = "sol61"
+model = "global.openai.gpt-6.2-sol"
+alias = "sol"
+
+[[projects.agent.providers.models]]
+model = "global.openai.gpt-6.2-astra"
+alias = "astra"
 
 [[projects.platforms]]
 type = "feishu"
