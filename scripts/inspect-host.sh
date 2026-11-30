@@ -2,27 +2,47 @@
 # Read-only status for SSM Run Command. Never dump credentials or chat logs.
 set -euo pipefail
 
-for binary in cc-connect claude codex node; do
-    "/usr/bin/$binary" --version
-done
+if [[ -f /etc/systemd/system/cc-connect.service ]]; then
+    service_user=ccconnect
+    service_home=/var/lib/cc-connect
+    packages=/opt/cc-connect/node_modules
+    systemctl show cc-connect -p User -p NoNewPrivileges -p ProtectHome -p IPAddressDeny \
+        -p ActiveState -p SubState -p MainPID -p NRestarts -p DropInPaths
+else
+    service_user=ec2-user
+    service_home=/home/ec2-user
+    packages=/usr/lib/node_modules
+    ec2_uid=$(id -u ec2-user)
+    runuser -u ec2-user -- env XDG_RUNTIME_DIR="/run/user/$ec2_uid" \
+        systemctl --user show cc-connect \
+        -p ActiveState -p SubState -p MainPID -p NRestarts -p DropInPaths
+fi
 
-EC2_UID=$(id -u ec2-user)
-sudo -u ec2-user env XDG_RUNTIME_DIR="/run/user/$EC2_UID" \
-    systemctl --user show cc-connect \
-    -p ActiveState -p SubState -p MainPID -p NRestarts -p DropInPaths
-
-python3.12 - <<'PY'
+rpm -q nodejs22 || rpm -q nodejs
+# Treat service-writable TOML as untrusted: do not open it as root or echo parse errors.
+runuser -u "$service_user" -- /usr/bin/python3.12 -I - "$service_home" "$packages" <<'PY'
 from pathlib import Path
 import json
+import sys
 import tomllib
 
-home = Path("/home/ec2-user")
+home = Path(sys.argv[1])
+packages = Path(sys.argv[2])
+for name in ("cc-connect", "@anthropic-ai/claude-code", "@openai/codex"):
+    try:
+        version = json.loads((packages / name / "package.json").read_text())["version"]
+    except (OSError, ValueError, KeyError):
+        version = "unknown"
+    print(json.dumps({"package": name, "installed_version": version}))
 paths = (
     home / ".cc-connect/config.toml",
     home / ".cc-connect/agents/codex/config.toml",
 )
 for path in paths:
-    data = tomllib.loads(path.read_text())
+    try:
+        data = tomllib.loads(path.read_text())
+    except (OSError, ValueError):
+        sys.exit(f"Cannot read or parse {path}")
     summary = {"file": str(path), "toml_valid": True}
     if path == paths[0]:
         summary["projects"] = []

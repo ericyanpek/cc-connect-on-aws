@@ -1,111 +1,57 @@
-# 部署
+# 部署：新实例基线
 
 ## 准备
 
-- 本机安装 AWS CLI v2、Session Manager plugin 和 Python 3.11+，用现有 profile 认证。设置 `AWS_PROFILE` 可以选择非默认 profile，不要把 AK/SK 写入仓库。
-- 选择同一个 VPC 中有出站网络的子网。默认模板面向可访问互联网的子网；需要能访问 SSM、npm、NodeSource、飞书、GitHub 和模型 API。无入站规则不代表无需出站网络。
-- 确认实例类型在目标可用区可用。默认 `m8i.2xlarge`，可通过参数选择其他 **x86_64** 类型；模板使用 Amazon Linux 2023 x86_64 AMI。
-- 准备两个飞书企业自建应用，一个对应 Claude Code，一个对应 Codex。启用机器人、长连接事件订阅、消息接收与发送权限，发布应用并限制可用范围。具体飞书步骤参考 [cc-connect 1.5.0 文档](https://github.com/chenhg5/cc-connect/tree/v1.5.0)。
-- 准备目标区域可用的模型和 Bedrock API key。示例使用 Claude `us-east-1`、Codex Mantle `us-west-2`，凭证独立配置。示例模型不是所有账号都能调用，需检查自己的模型访问权限。
-
-示例模型 ID 参考 2026-10-12 的运行配置：Claude Opus 5.5、GPT-6.1 Sol。当日只复核配置与服务状态，未重新执行模型推理测试。
+- 本机使用 AWS CLI v2、Session Manager plugin 和短期 AWS 身份（例如 IAM Identity Center）。不要把本机 AWS、GitHub 或 Codex 凭证复制给机器人。
+- 选择同一 VPC 中具备 HTTPS 出站的 IPv4 子网，优先用已有私有子网及 NAT。公网子网也可用，但须有 IPv4 公网出站能力，安全组仍为零入站。需要访问 SSM、AL2023 软件源、npm、GitHub、飞书和模型 API。
+- 准备两个飞书自建 App，限制应用可用范围，只启用必要机器人权限；启用长连接及消息事件，不开放 webhook。具体见 [飞书文档](https://github.com/chenhg5/cc-connect/blob/v1.5.4/docs/feishu.md)。
+- 准备受限、可轮换的两份模型凭证及对应模型访问权限。示例中 Claude 使用 Bedrock `us-east-1`，Codex 使用 Mantle `us-west-2`。本模板不从 Parameter Store 取密钥，也不让机器人使用 EC2 实例角色。已有依赖实例角色的机器请先看[迁移说明](security.md#现有主机迁移)。
 
 ## 1. 创建主机
 
-在部署区域的 Parameter Store 中，手动创建 **SecureString** `/cc-connect/bedrock-api-key`，存入 Claude 使用的 Bedrock API key。模板授予实例读取这个参数的权限；使用自定义 KMS key 时，还需单独授予 `kms:Decrypt`。
-
 ```bash
 aws sts get-caller-identity
-aws cloudformation validate-template \
-  --template-body file://cc-connect-stack.yaml --region us-east-1
-
-# 替换 VPC 和子网 ID。实例、EBS 和网络资源按实际使用计费。
+# 替换 VPC/子网 ID；使用新栈名试运行，不覆盖旧栈。
 aws cloudformation deploy \
   --template-file cc-connect-stack.yaml \
-  --stack-name cc-connect \
+  --stack-name cc-connect-hardened \
   --capabilities CAPABILITY_IAM \
   --parameter-overrides VpcId=vpc-REPLACE SubnetId=subnet-REPLACE \
   --region us-east-1
 
 INSTANCE_ID=$(aws cloudformation describe-stacks \
-  --stack-name cc-connect --region us-east-1 \
+  --stack-name cc-connect-hardened --region us-east-1 \
   --query "Stacks[0].Outputs[?OutputKey=='InstanceId'].OutputValue" --output text)
 aws ssm start-session --target "$INSTANCE_ID" --region us-east-1
 ```
 
-模板安装 [版本基线](../versions.json) 中的三个官方 npm 包、Node 22、Git 和 Python 3.12，创建 systemd user service，并启用 `ec2-user` lingering。初始化日志在 `/var/log/cc-connect-userdata.log`。
+实例使用 AL2023 x86_64、系统包仓库的 Node 22。npm 安装过程用非 root 用户，最终软件目录由 root 持有。初始化创建系统服务和 `/var/lib/cc-connect`，但不会启动机器人。进入 SSM 后先执行 `sudo cloud-init status --wait`，查 `/var/log/cc-connect-userdata.log` 确认初始化成功；CloudFormation `CREATE_COMPLETE` 不代表 UserData 执行成功。
 
-CloudFormation 栈创建成功不保证 UserData 已成功执行。进入 SSM 后，先运行 `sudo cloud-init status --wait` 并确认 `/usr/bin/cc-connect --version` 等版本输出。此时服务尚未启用，下一步配置完成后再启动。
+## 2. 配置双机器人
 
-## 2. 配置两个机器人
-
-在 SSM 会话中切换到实例用户，获取此仓库：
+通过 SSM 取得与已部署模板一致的 Git checkout。以下命令仅用于新主机；已有配置先备份再合并：
 
 ```bash
-sudo -iu ec2-user
-git clone https://github.com/ericyanpek/cc-connect-on-aws.git ~/cc-connect-on-aws
-cd ~/cc-connect-on-aws
-
-install -d -m 700 ~/.cc-connect ~/.cc-connect/agents/codex
-mkdir -p ~/workspaces/projects ~/workspaces/research
-install -m 600 examples/cc-connect.example.toml ~/.cc-connect/config.toml
-install -m 600 examples/codex.example.toml ~/.cc-connect/agents/codex/config.toml
+ROBOT_HOME=/var/lib/cc-connect
+sudo install -m 0600 -o ccconnect -g ccconnect examples/cc-connect.example.toml "$ROBOT_HOME/.cc-connect/config.toml"
+sudo install -m 0600 -o ccconnect -g ccconnect examples/codex.example.toml "$ROBOT_HOME/.cc-connect/agents/codex/config.toml"
+sudo install -m 0600 -o root -g root examples/cc-connect.env.example /etc/cc-connect.env
+sudoedit "$ROBOT_HOME/.cc-connect/config.toml" /etc/cc-connect.env
 ```
 
-这些安装命令用于新主机，已有配置应先备份再编辑。
+- 填两个 App 的 `app_id`、`app_secret` 和各自所属 App 的 `allow_from` 私聊用户 `open_id`。新应用可通过飞书按 App 查询用户 ID；不要临时开启 `*`。不开 `admin_from`；运维继续走 SSM。
+- `/etc/cc-connect.env` 写入两份专用模型凭证，使用 `NAME=value`。不要通过命令参数、UserData 或 Run Command 传入密钥。该文件只给 systemd 读取，不导入交互 shell。短期凭证要在到期前轮换。
+- 两个 project 的默认模型分别在活跃 provider 中维护。Codex 的 Mantle endpoint 和凭证变量名在独立 `CODEX_HOME` 配置；不需要 `codex login`，不接触桌面 `~/.codex`。
 
-用编辑器填写 `~/.cc-connect/config.toml` 中的 `REPLACE_*`：
-
-- 两个 App 各自的 `app_id`、`app_secret`。
-- 每个 App 对应的用户 `open_id`，同时写入该 project 的 `admin_from` 和 `allow_from`。通过该 App 的用户查询接口获取；已有机器人可以分别发送 `/whoami` 获取。不要用另一个 App 的 ID，也不要把名单设为 `*` 来排查身份问题。
-- 各自活跃 provider 的默认 `model` 和 `models` 列表，保持默认模型在列表中。不要另外设置 `agent.options.model`。
-
-通过 `sudoedit /etc/cc-connect.env` 增加 `CC_CODEX_BEDROCK_API_KEY`。保留模板已写入的 Claude 凭证；变量名称可参考 [环境示例](../examples/cc-connect.env.example)。这里使用简单的 `NAME=value` 格式，不写 `export`、命令或多行值。不要把实际密钥粘贴到 Run Command 脚本。
+## 3. 私聊验证
 
 ```bash
-sudo chown root:ec2-user /etc/cc-connect.env
-sudo chmod 640 /etc/cc-connect.env
+sudo systemctl enable --now cc-connect.service
+sudo systemctl status cc-connect --no-pager
 ```
 
-Codex 的 endpoint 和 `env_key` 放在它的独立配置中。不要为机器人运行 `codex login` 来改写 `~/.codex/auth.json`，也不要把 Mantle key 写入 cc-connect provider 的 `api_key` 字段。
+1. 保持 `allow_chat = "deny-all-groups"`，先在两个机器人各自的私聊中发 `/whoami`，确认用户 ID，并分别记录私聊的 `Chat ID`。初始配置下用 `/model switch <alias>` 文本命令，不依赖卡片回调。
+2. 如要保留 `/model` 按钮，仅把各 App 的 `allow_chat` 改成它自己的**私聊** Chat ID，并在飞书为该 App 配置长连接的卡片回调；重启服务。不要填群 ID。按钮无响应先复核 Chat ID 和订阅，不要放宽到 `*`。
+3. 验证两个 App 的模型推理、私聊 `/model`、历史会话（如迁移）及确实需要的 MCP。安全验收见[加固说明](security.md#上线验收)。
 
-## 3. 启用与验证
-
-先确认 TOML 能解析、占位符已替换：
-
-```bash
-python3.12 - <<'PY'
-from pathlib import Path
-import tomllib
-for path in (
-    Path.home() / ".cc-connect/config.toml",
-    Path.home() / ".cc-connect/agents/codex/config.toml",
-):
-    text = path.read_text()
-    tomllib.loads(text)
-    if "REPLACE_" in text:
-        raise SystemExit(f"尚未填写完成：{path}")
-print("TOML 配置检查通过")
-PY
-
-export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-systemctl --user daemon-reload
-systemctl --user enable --now cc-connect.service
-systemctl --user show cc-connect -p ActiveState -p SubState -p NRestarts
-```
-
-在本机也可以执行：
-
-```bash
-python3 scripts/ssm-run.py scripts/inspect-host.sh --region us-east-1
-```
-
-在两个飞书机器人分别检查 `/whoami`、`/model` 并发起一次模型请求。模型列表正确或服务 active 只说明部分配置通过，实际响应和调用记录才说明认证、区域和模型选择可用。
-
-需要排查时，在实例上查看 `journalctl --user -u cc-connect` 和 `~/.cc-connect/logs/cc-connect.log`。日志可能包含消息内容，不要原样提交到公开 issue。
-
-## 已有主机
-
-这份模板用于新实例初始化。已有主机按 [运维说明](operations.md) 备份、更新 npm 包、合并配置并重启验证，不要直接重跑旧初始化脚本或 `cc-connect daemon install`。
-
-现有栈更新需先查看 CloudFormation change set；UserData 修改不会替你完成运行中配置迁移，某些实例属性变更还可能触发替换。根卷配置为随实例删除，项目与会话备份应存放在实例之外。
+排错用 `sudo journalctl -u cc-connect` 和 `/var/lib/cc-connect/.cc-connect/logs/cc-connect.log`；只分享脱敏摘要。

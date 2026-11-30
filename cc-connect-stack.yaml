@@ -1,15 +1,13 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: cc-connect on EC2 with Bedrock API key, accessed via SSM Session Manager (no inbound ports).
+Description: Private Feishu coding bots on an isolated EC2 service account; host administration via SSM, no inbound ports.
 
 Metadata:
   AWSToolsMetrics:
     AWSAgentToolkit: aws-cloudformation@3
-
-# IMPORTANT: Before deploying this stack, create the Bedrock API key SSM parameter
-# yourself in Parameter Store (CloudFormation cannot create SecureString
-# parameters). Do not put the credential in this template or shell history.
-#
-# The instance role below grants read access to that parameter by ARN.
+  com.aws.cloudformation.Context:
+    ref:
+      - docs/deployment.md
+      - docs/security.md
 
 Parameters:
   InstanceType:
@@ -18,15 +16,18 @@ Parameters:
     Description: EC2 instance type (m8i.* is x86_64, same arch as t3 — no AMI change needed)
   CcConnectVersion:
     Type: String
-    Default: 1.5.0
-    Description: Official cc-connect npm release; keep aligned with versions.json
+    Default: 1.5.4
+    AllowedValues: ['1.5.4']
+    Description: Reviewed cc-connect release with the Feishu card sender check.
   ClaudeCodeVersion:
     Type: String
     Default: 2.1.285
+    AllowedPattern: '[0-9]+\.[0-9]+\.[0-9]+'
     Description: '@anthropic-ai/claude-code npm version; verified 2026-09-30'
   CodexVersion:
     Type: String
     Default: 0.159.2
+    AllowedPattern: '[0-9]+\.[0-9]+\.[0-9]+'
     Description: '@openai/codex npm version to pin for the codex agent'
   VolumeSizeGiB:
     Type: Number
@@ -35,21 +36,24 @@ Parameters:
   BedrockRegion:
     Type: String
     Default: us-east-1
+    AllowedPattern: '[a-z]{2}(-[a-z]+)+-[0-9]+'
     Description: AWS region used by Claude Code to call Bedrock
   # Robot models belong to the active providers in ~/.cc-connect/config.toml.
   # Codex has an isolated home and its own endpoint/credential configuration.
   # This template bootstraps the host; it does not provision bot app credentials.
   VpcId:
     Type: AWS::EC2::VPC::Id
-    Description: VPC to deploy into (use the default VPC)
+    Description: VPC containing the selected subnet
   SubnetId:
     Type: AWS::EC2::Subnet::Id
-    Description: Public subnet in the chosen VPC
+    Description: Subnet with HTTPS egress, preferably private with NAT or equivalent egress
 
 Resources:
 
   InstanceRole:
     Type: AWS::IAM::Role
+    # Host management only; the bot service cannot reach IMDS. No secret or
+    # model access on this profile. This deployment does not use SSM parameters.
     Properties:
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
@@ -59,17 +63,22 @@ Resources:
               Service: ec2.amazonaws.com
             Action: sts:AssumeRole
       ManagedPolicyArns:
-        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore
       Policies:
-        - PolicyName: ReadBedrockApiKeyParam
+        - PolicyName: DenyParameterStoreReads
           PolicyDocument:
             Version: '2012-10-17'
             Statement:
-              - Effect: Allow
+              # The managed policy already grants GetParameter(s) on "*";
+              # deleting the old scoped Allow alone would not remove access.
+              - Effect: Deny
                 Action:
                   - ssm:GetParameter
+                  - ssm:GetParameters
+                  - ssm:GetParametersByPath
+                  - ssm:GetParameterHistory
                 Resource:
-                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/cc-connect/bedrock-api-key
+                  - !Sub arn:${AWS::Partition}:ssm:*:*:parameter/*
 
   InstanceProfile:
     Type: AWS::IAM::InstanceProfile
@@ -79,20 +88,22 @@ Resources:
 
   InstanceSG:
     Type: AWS::EC2::SecurityGroup
+    # Dedicated to this host. Session Manager and Feishu both initiate outbound.
     Properties:
-      GroupDescription: cc-connect host - no inbound, all outbound
+      GroupDescription: cc-connect host - no inbound
       VpcId: !Ref VpcId
       SecurityGroupEgress:
-        - IpProtocol: -1
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
           CidrIp: 0.0.0.0/0
-          Description: Allow all outbound (Bedrock, Feishu WS, GitHub, npm)
+          Description: HTTPS and WSS (SSM, Bedrock, Feishu, GitHub, npm)
       # SecurityGroupIngress intentionally omitted = no inbound rules
 
   Instance:
     Type: AWS::EC2::Instance
-    # Personal Feishu agents, maintained through SSM. Use official npm releases.
-    # UserData runs only on first boot; existing hosts need a separate SSM update.
-    # Keep credentials out of bootstrap logs and preserve project/session data.
+    # Existing hosts need a separate migration; never treat UserData changes
+    # as an in-place migration. Snapshots must live outside the host.
     Properties:
       InstanceType: !Ref InstanceType
       ImageId: '{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}'
@@ -100,6 +111,12 @@ Resources:
       SecurityGroupIds:
         - !Ref InstanceSG
       SubnetId: !Ref SubnetId
+      MetadataOptions:
+        HttpEndpoint: enabled
+        HttpTokens: required
+        HttpPutResponseHopLimit: 1
+        HttpProtocolIpv6: disabled
+        InstanceMetadataTags: disabled
       BlockDeviceMappings:
         - DeviceName: /dev/xvda
           Ebs:
@@ -109,87 +126,175 @@ Resources:
             DeleteOnTermination: true
       Tags:
         - Key: Name
+          Value: !Ref AWS::StackName
+        - Key: Workload
           Value: cc-connect
       UserData:
         Fn::Base64: !Sub |
           #!/bin/bash
           set -euo pipefail
-          umask 022
+          umask 077
           exec > >(tee -a /var/log/cc-connect-userdata.log) 2>&1
 
-          # 1. Use the verified Node.js 22 runtime.
-          curl -fsSL https://rpm.nodesource.com/setup_22.x | bash -
-          dnf install -y nodejs git jq python3.12
+          # AL2023 repository, not a third-party root shell bootstrap.
+          dnf install -y nodejs22 nodejs22-npm git jq python3.12
+          useradd --system --user-group --no-create-home \
+            --home-dir /var/lib/cc-connect --shell /sbin/nologin ccconnect
+          useradd --system --user-group --no-create-home \
+            --home-dir /nonexistent --shell /sbin/nologin ccconnect-install
 
-          # 2. Install Claude Code, Codex, and cc-connect globally.
-          #    Pin the versions verified together; update versions.json too.
-          npm install -g @anthropic-ai/claude-code@${ClaudeCodeVersion}
-          npm install -g @openai/codex@${CodexVersion}
-          npm install -g cc-connect@${CcConnectVersion}
+          # npm lifecycle programs run as a separate, unprivileged installer.
+          # Seal the installation before starting any process as ccconnect.
+          install -d -m 0755 -o ccconnect-install -g ccconnect-install /opt/cc-connect
+          systemd-run --wait --collect --pipe --uid=ccconnect-install \
+            -p UMask=0022 -p NoNewPrivileges=yes -p PrivateTmp=yes \
+            -p ProtectHome=yes -p ProtectSystem=strict \
+            -p ReadWritePaths=/opt/cc-connect \
+            -p 'IPAddressDeny=169.254.169.254/32 fd00:ec2::254/128' \
+            /usr/bin/env HOME=/opt/cc-connect /usr/bin/npm-22 \
+            install --prefix /opt/cc-connect --no-audit --no-fund --foreground-scripts \
+            --registry https://registry.npmjs.org \
+            @anthropic-ai/claude-code@${ClaudeCodeVersion} \
+            @openai/codex@${CodexVersion} cc-connect@${CcConnectVersion}
+          chown -hR root:root /opt/cc-connect
+          chmod -R go-w /opt/cc-connect
+          find /opt/cc-connect -type f -perm /6000 -exec chmod a-s {} +
 
-          # 3. Pull Bedrock API key from SSM and write env file
-          API_KEY="$(aws ssm get-parameter \
-            --name /cc-connect/bedrock-api-key \
-            --with-decryption \
-            --region ${AWS::Region} \
-            --query Parameter.Value --output text)"
+          install -d -m 0700 -o ccconnect -g ccconnect \
+            /var/lib/cc-connect /var/lib/cc-connect/.cc-connect \
+            /var/lib/cc-connect/.cc-connect/agents \
+            /var/lib/cc-connect/.cc-connect/agents/codex \
+            /var/lib/cc-connect/.cc-connect/logs /var/lib/cc-connect/workspaces \
+            /var/lib/cc-connect/workspaces/projects /var/lib/cc-connect/workspaces/research
+          install -d -m 0755 /usr/local/libexec
+          cat >/usr/local/libexec/cc-connect-preflight.py <<'PY'
+          import os
+          import re
+          import sys
+          import tomllib
+          from pathlib import Path
 
-          # Interactive access reads the same credential file without duplicating it.
-          cat >/etc/profile.d/cc-connect.sh <<'EOF'
-          if [ -r /etc/cc-connect.env ]; then
-              . /etc/cc-connect.env
-              export AWS_REGION AWS_BEARER_TOKEN_BEDROCK
-              export CLAUDE_CODE_USE_BEDROCK=1
-              unset CC_CODEX_BEDROCK_API_KEY
-          fi
-          EOF
-          chown root:ec2-user /etc/profile.d/cc-connect.sh
-          chmod 640 /etc/profile.d/cc-connect.sh
+          BLOCKED = {
+              "shell", "show", "diff", "dir", "mode", "provider", "config",
+              "upgrade", "restart", "web", "commands", "cron", "timer",
+              "heartbeat", "bind", "workspace",
+          }
 
-          # Restrict permissions before writing credentials. The independent
-          # Codex Mantle credential is added when provisioning that agent.
-          install -m 640 -o root -g ec2-user /dev/null /etc/cc-connect.env
-          cat >/etc/cc-connect.env <<EOF
-          AWS_REGION=${BedrockRegion}
-          AWS_BEARER_TOKEN_BEDROCK=$API_KEY
-          EOF
-          unset API_KEY
+          def require(ok, message):
+              if not ok:
+                  sys.exit("cc-connect preflight: " + message)
 
-          # One service definition. Enable it only after provisioning bot config.
-          sudo -u ec2-user mkdir -p /home/ec2-user/.config/systemd/user
-          cat >/home/ec2-user/.config/systemd/user/cc-connect.service <<'EOF'
+          def load(path):
+              try:
+                  return tomllib.loads(path.read_text(encoding="utf-8"))
+              except (OSError, ValueError):
+                  sys.exit("cc-connect preflight: cannot read or parse " + path.name)
+
+          root = Path.home() / ".cc-connect"
+          config = load(root / "config.toml")
+          codex = load(root / "agents/codex/config.toml")
+          for feature in ("bridge", "management", "webhook"):
+              require(not config.get(feature, {}).get("enabled"), feature + " must be disabled")
+          require(not config.get("hooks") and not config.get("commands"),
+                  "global hooks and custom commands must be absent")
+          projects = config.get("projects", [])
+          require(len(projects) == 2, "expected two Feishu projects")
+          apps, types = set(), set()
+          for project in projects:
+              required_commands = project.get("disabled_commands", [])
+              require(isinstance(required_commands, list)
+                      and BLOCKED.issubset(required_commands), "unsafe commands are not disabled")
+              require(not project.get("users") and not project.get("admin_from"),
+                      "project chat administrators and role overrides must be absent")
+              agent = project.get("agent", {})
+              kind = agent.get("type")
+              args = agent.get("options", {})
+              types.add(kind)
+              require(
+                  kind == "claudecode" and args.get("mode") == "default"
+                  or kind == "codex" and args.get("mode") == "auto-edit"
+                  and args.get("backend") == "app_server"
+                  and args.get("app_server_url") == "stdio"
+                  and args.get("codex_home") == str(root / "agents/codex"), "unsafe agent settings")
+              platforms = project.get("platforms", [])
+              require(len(platforms) == 1 and platforms[0].get("type") == "feishu",
+                      "each project must have exactly one Feishu platform")
+              feishu = platforms[0].get("options", {})
+              require(re.fullmatch(r"ou_[A-Za-z0-9_-]+", str(feishu.get("allow_from", ""))),
+                      "allow_from must be a single App-specific open_id")
+              chat = str(feishu.get("allow_chat", ""))
+              require(chat == "deny-all-groups" or re.fullmatch(r"oc_[A-Za-z0-9_-]+", chat),
+                      "allow_chat must be the deny sentinel or the private chat ID")
+              require(not any(feishu.get(k) for k in
+                              ("group_only", "group_reply_all", "encrypt_key", "peer_bots"))
+                      and feishu.get("require_mention") is not False,
+                      "group broadcast, webhooks and peer bots must be off")
+              app = str(feishu.get("app_id", ""))
+              secret = feishu.get("app_secret")
+              require(re.fullmatch(r"cli_[A-Za-z0-9_-]+", app) and isinstance(secret, str)
+                      and secret.strip() and "REPLACE_" not in secret,
+                      "Feishu app credentials are incomplete")
+              apps.add(app)
+          require(types == {"claudecode", "codex"} and len(apps) == 2,
+                  "expected Claude and Codex with distinct Feishu apps")
+          require(codex.get("sandbox_mode") == "workspace-write"
+                  and codex.get("approval_policy") == "never", "unsafe Codex settings")
+          for key in ("AWS_BEARER_TOKEN_BEDROCK", "CC_CODEX_BEDROCK_API_KEY"):
+              value = os.getenv(key, "")
+              require(value.strip() and "REPLACE_" not in value, "missing service credential " + key)
+          PY
+          chmod 0644 /usr/local/libexec/cc-connect-preflight.py
+
+          # Root-owned service. No bot credentials are provisioned by UserData.
+          cat >/etc/systemd/system/cc-connect.service <<'EOF'
           [Unit]
-          Description=cc-connect official ${CcConnectVersion}
+          Description=cc-connect Feishu bots
+          Wants=network-online.target
           After=network-online.target
           StartLimitIntervalSec=300
-          StartLimitBurst=10
+          StartLimitBurst=5
 
           [Service]
           Type=simple
-          ExecStart=/usr/bin/cc-connect --config /home/ec2-user/.cc-connect/config.toml
-          WorkingDirectory=/home/ec2-user/.cc-connect
+          User=ccconnect
+          Group=ccconnect
+          UMask=0077
+          StateDirectory=cc-connect
+          StateDirectoryMode=0700
+          WorkingDirectory=/var/lib/cc-connect
+          ExecStartPre=/usr/bin/python3.12 -I /usr/local/libexec/cc-connect-preflight.py
+          ExecStart=/opt/cc-connect/node_modules/.bin/cc-connect --config /var/lib/cc-connect/.cc-connect/config.toml
           EnvironmentFile=/etc/cc-connect.env
-          Environment="PATH=/home/ec2-user/.local/bin:/usr/local/bin:/usr/bin:/bin"
-          Environment="CODEX_HOME=/home/ec2-user/.cc-connect/agents/codex"
-          Environment="CC_LOG_FILE=/home/ec2-user/.cc-connect/logs/cc-connect.log"
+          Environment="HOME=/var/lib/cc-connect"
+          Environment="PATH=/opt/cc-connect/node_modules/.bin:/usr/local/bin:/usr/bin:/bin"
+          Environment="CODEX_HOME=/var/lib/cc-connect/.cc-connect/agents/codex"
+          Environment="AWS_REGION=${BedrockRegion}" "AWS_EC2_METADATA_DISABLED=true"
+          Environment="DISABLE_AUTOUPDATER=1"
+          Environment="CC_LOG_FILE=/var/lib/cc-connect/.cc-connect/logs/cc-connect.log"
           Environment="CC_LOG_MAX_SIZE=10M"
-          Restart=always
+          Environment="CC_LOG_MAX_BACKUPS=2"
+          NoNewPrivileges=yes
+          CapabilityBoundingSet=
+          ProtectSystem=strict
+          ProtectHome=yes
+          ProtectProc=invisible
+          PrivateTmp=yes
+          ProtectKernelTunables=yes
+          ProtectKernelModules=yes
+          ProtectControlGroups=yes
+          RestrictSUIDSGID=yes
+          InaccessiblePaths=-/var/lib/amazon/ssm -/var/log/amazon/ssm
+          IPAddressDeny=169.254.169.254/32 fd00:ec2::254/128
+          Restart=on-failure
           RestartSec=5
           KillMode=control-group
           TimeoutStopSec=45
 
           [Install]
-          WantedBy=default.target
+          WantedBy=multi-user.target
           EOF
-          chown -R ec2-user:ec2-user /home/ec2-user/.config
-
-          # 4. Prep ec2-user workspace dirs
-          sudo -u ec2-user mkdir -p /home/ec2-user/.cc-connect
-          sudo -u ec2-user mkdir -p /home/ec2-user/workspaces
-
-          # 5. Enable systemd user lingering so cc-connect daemon stays up
-          #    even when no interactive ec2-user session is logged in.
-          loginctl enable-linger ec2-user
+          chmod 0644 /etc/systemd/system/cc-connect.service
+          systemctl daemon-reload
 
           echo "cc-connect host bootstrap complete; provision bot configuration before starting service"
 
@@ -200,6 +305,3 @@ Outputs:
   ConnectCommand:
     Description: Command to open a Session Manager shell from your laptop
     Value: !Sub aws ssm start-session --target ${Instance} --region ${AWS::Region}
-  ParamName:
-    Description: SSM parameter that holds the Bedrock API key (must be created out-of-band as SecureString)
-    Value: /cc-connect/bedrock-api-key

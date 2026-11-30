@@ -1,120 +1,28 @@
 # 运维
 
-## SSM 与服务
+## 日常入口
 
-本机 `scripts/ssm-run.py` 使用 AWS CLI 凭证链；`AWS_PROFILE` 可选择 profile。默认解析 `us-east-1` 的 `cc-connect` 栈 `InstanceId`，也可传 `--region`、`--stack` 或 `--instance`。Run Command 在实例上通常以 root 运行，提交前需审阅脚本。
-
-```bash
-python3 scripts/ssm-run.py scripts/inspect-host.sh --timeout 120
-```
-
-执行器有限时轮询并传播远端失败状态。本地轮询超时或终止不等于取消远端命令，可凭输出的 command ID 在 SSM 中查询或取消。
-
-SSM 会话中管理 `ec2-user` 的服务：
+飞书跑项目任务、阅读、模型切换和经核准的 MCP。整机运维、安装、MCP/provider 管理及服务重启，由本机短期身份经 SSM 操作。桌面 Codex 如使用 SSH-over-SSM，走独立交互用户和 `~/.codex`，不挂载给机器人。SSH-over-SSM 的会话内容不支持 Session Manager 会话日志；需要命令审计时使用启用日志的普通 Session Manager shell。
 
 ```bash
-EC2_UID=$(id -u ec2-user)
-sudo -u ec2-user env XDG_RUNTIME_DIR="/run/user/$EC2_UID" \
-  systemctl --user show cc-connect \
-  -p ActiveState -p SubState -p MainPID -p NRestarts -p DropInPaths
+sudo systemctl show cc-connect -p ActiveState -p SubState -p User -p MainPID -p NRestarts -p DropInPaths
 ```
 
-服务使用 `/usr/bin/cc-connect`、`/etc/cc-connect.env` 和独立 `CODEX_HOME`，并设置自动重启、重启频率限制、进程组回收和 cc-connect 日志轮转。修改 unit 后执行 `daemon-reload` 再重启。不要反复调用 `cc-connect daemon install` 覆盖这个 unit。
+本机也可执行 `python3 scripts/ssm-run.py scripts/inspect-host.sh --region us-east-1 --stack cc-connect-hardened --timeout 120`。`ssm-run.py` 使用本地 AWS CLI 凭证链，会提交任意脚本给指定实例（通常以 root 执行），只给运维人员使用。脚本和输出会进 SSM 记录，不传凭证或完整配置。轮询超时不等于远端已取消；保留 command ID。
 
-## 升级和恢复
+## 模型、工作区和 MCP
 
-1. 记录当前版本、unit 和 drop-in 路径。备份两套机器人配置、凭证文件、服务定义、项目文件及会话数据；备份含凭证时使用 root 专属目录。需要复制正在使用的 SQLite 数据库时，先停止使用它的客户端，或使用 SQLite backup API，不能只复制主库文件而丢掉 WAL。
-2. 保持 cc-connect 为官方 `1.5.0`。查询 Claude Code、Codex 的 npm 发布版本，先选定要测试的明确版本，再安装。不要把 `latest` 长期写入部署模板。
-3. 在维护窗口停止 cc-connect，以 `umask 022` 安装三个官方 npm 包。合并配置时保留 App、名单和会话数据，移除确认已失效的自编译入口与 service drop-in。
-4. 重启服务，验证进程实际加载的版本、两个飞书 App、模型响应和所用 MCP。npm 升级不会替换已经运行的旧进程。
-5. 验证通过后，同步 `versions.json`、CloudFormation 参数默认值和 README，记录验证日期。
+- 两套机器人共享 `/var/lib/cc-connect/workspaces/projects`，调研资料放 `workspaces/research`。两套 agent 是同一个 Unix 身份，**互相之间没有权限隔离**；同时编辑同一仓库时用独立分支/工作树。
+- 模型和别名在各自活跃 provider 维护；不重复设置 `agent.options.model` 或 Codex 顶层 `model`。换 endpoint 与认证方式要一起验证。实际模型授权以服务侧策略为准，不靠 `/model` 菜单。
+- Codex 机器人配置和 MCP 在 `/var/lib/cc-connect/.cc-connect/agents/codex`；Claude 状态在服务账号的 `~/.claude`。通过 SSM 安装可信版本并校验来源。不要迁移个人凭证、未审查的 MCP、插件、hooks 或计划任务。
+- 公开搜索可保留 AgentCore Web Search/Tavily 等工具，但按实际认证另行开最小权限。AWS MCP 的文档查询与账号操作分开；端点自己的执行角色不受本机 IMDS 限制，不给机器人通用写权限。私有代码/客户信息不作为公开搜索查询发送。
 
-恢复时重装上次记录的 npm 版本，恢复对应配置与 unit，再 `daemon-reload`、启动和验证。不要把其他客户端正在使用的 `~/.codex/` 回滚到旧快照。
+## 升级、轮换和恢复
 
-实例专属的一次性迁移程序不作为公共安装器发布；迁移需要按实际配置制定方案。旧脚本位于 [legacy](../legacy/README.md)，已禁止直接执行。
+1. 备份配置、项目和会话到独立受限加密位置。停相关进程或用 SQLite backup API 得到一致的 SQLite 数据；迁移/升级前先测试恢复。
+2. 升级前审查版本和安全修复，在测试主机验证双 App、会话恢复、模型返回、卡片和 MCP。不要用不受控的 `latest`，不要回退到缺少卡片鉴权的 `1.5.0`。沿用非 root 安装、root 控制最终目录的方式，不让机器人自更新。切换版本后同步模板、`versions.json` 和测试。
+3. 用 `sudoedit` 修改 `/etc/cc-connect.env`，确认仍为 `root:root 0600`，重启验证后撤销旧凭证。模型凭证仍对服务进程可见，文件权限不替代权限约束和轮换。
+4. 用 `sudo systemctl restart cc-connect` 应用修改，会中断机器人任务；如果修改了 unit，先 `daemon-reload`。不要运行 `cc-connect daemon install` 来替换此 unit。
+5. 若失败，不覆盖桌面 `~/.codex`，也不恢复旧的飞书整机权限。保留最近一次通过验收的受限版本供回滚；并行部署时使用测试 App，正式切流前先停旧消费者。
 
-## 模型与配置归属
-
-- **cc-connect**：project 的 `agent.options.provider` 选择 provider；活跃 provider 的 `model` 和 `models` 是机器人模型来源。不要同时写 `agent.options.model`、全局 `ANTHROPIC_MODEL` 或 Codex 顶层 `model`。
-- **Claude**：`CLAUDE_CODE_USE_BEDROCK` 和区域在 Claude provider 的 `env` 中。检查 `~/.claude/settings.json` 的模型限制；过时的 `availableModels` 可能干扰显式模型选择。调整前保留其他有用设置。
-- **Codex**：`~/.cc-connect/agents/codex/config.toml` 定义 Mantle endpoint、`wire_api = "responses"` 和 `env_key = "CC_CODEX_BEDROCK_API_KEY"`。与 `~/.codex/` 的其他客户端状态隔离。
-- **飞书**：`open_id` 属于具体 App；管理员与访问名单使用该机器人的 `/whoami` ID。
-
-新增模型时，先确认账号、endpoint、区域和 API 支持它，再加入对应 provider 的列表；通过 `/model` 切换并检查实际返回的模型。跨 endpoint 或认证方式的变更还需要更新 Codex 独立 provider，不能只换模型字符串。
-
-## 整机运维权限
-
-公开示例中 Codex 使用 `mode = "auto-edit"` 和 `sandbox_mode = "workspace-write"`。cc-connect 1.5.0 的 app-server 实现对 auto-edit/full-auto 均使用 workspace-write、approval never；它不会对每条 shell 命令逐条询问。
-
-如果明确要让机器人修改整机和自身配置，在 cc-connect 的 **Codex project** 中设置：
-
-```toml
-[projects.agent.options]
-# 保留现有其他 options
-mode = "yolo"
-```
-
-在它的独立 Codex 配置的顶层设置：
-
-```toml
-sandbox_mode = "danger-full-access"
-approval_policy = "never"
-```
-
-同时检查并处理已有 `default_permissions`、`approvals_reviewer` 或 profile 中可能冲突的权限配置，然后重启 app-server。两处设置需保持一致；cc-connect 会在启动会话时传递权限参数。
-
-这会允许机器人以 `ec2-user` 的权限修改本机文件。标准 Amazon Linux 的 `ec2-user` 通常具备免密 sudo，因此整机模式也能管理系统。它不会自动增加 AWS IAM 权限，AWS API 权限仍由实际使用的凭证决定。将飞书 App 的可用范围、`admin_from` 和 `allow_from` 限定为实际运维者。
-
-机器人可在独立 home 下的 `AGENTS.md` 中记录配置位置和操作约定。直接重启 cc-connect 会终止正在执行的机器人会话；先保存并校验变更，再从外部 SSM 会话重启，或在说明完成情况后安排延迟重启：
-
-```bash
-# 以 ec2-user 运行
-XDG_RUNTIME_DIR="/run/user/$(id -u)" systemd-run --user \
-  --unit="cc-connect-restart-$(date +%s)" --on-active=10s \
-  /usr/bin/systemctl --user restart cc-connect.service
-```
-
-## MCP 和 AWS Agent Toolkit
-
-为机器人安装工具时，显式设置它的 `CODEX_HOME`：
-
-```bash
-export CODEX_HOME=/home/ec2-user/.cc-connect/agents/codex
-codex mcp --help
-codex plugin --help
-```
-
-AgentCore Web Search 的 endpoint、代理命令和认证因部署而异。在上述 home 注册自己的 `agentcore-websearch`，复用已验证的连接方式与环境变量引用；不要把凭证复制进仓库示例。
-
-AWS Agent Toolkit 使用 Codex 原生 `aws-core@agent-toolkit-for-aws` 插件。如果 Claude 已安装它，可先确认 marketplace 中存在 `plugins/aws-core/.codex-plugin/plugin.json`，且版本与已安装插件相符，再注册同一来源：
-
-```bash
-# 仅适用于已存在且已检查的 Claude marketplace checkout
-codex plugin marketplace add \
-  /home/ec2-user/.claude/plugins/marketplaces/agent-toolkit-for-aws
-codex plugin add aws-core@agent-toolkit-for-aws
-```
-
-全新主机应先按 [AWS Agent Toolkit](https://github.com/aws/agent-toolkit-for-aws) 的说明，通过 `codex plugin marketplace add aws/agent-toolkit-for-aws` 注册官方来源。插件提供 AWS MCP 时，移除确认重复的独立 `aws-mcp` 注册，保留其他 MCP。该模板不会自动复制 Claude 的插件或凭证。
-
-重启 app-server 后检查工具发现，分别做一次搜索和只读 AWS 查询。仅看到配置条目不代表 MCP 已连接。
-
-## 项目落盘
-
-示例把两个机器人初始 `work_dir` 设为 `/home/ec2-user/workspaces/projects`，可共同访问项目资料。推荐目录：
-
-```text
-/home/ec2-user/workspaces/
-├── projects/
-│   └── aws-sap-02/
-└── research/
-    └── YYYY-MM-topic/
-```
-
-对机器人明确指定完整路径，例如“在 `/home/ec2-user/workspaces/projects/aws-sap-02` 阅读资料”。需要固定某个项目时，可以把 `work_dir` 设置为该项目目录。cc-connect 不会根据文件夹名自动切换目录；`AGENTS.md` 只是工作约定，实际写入边界由 sandbox、操作系统权限和工作目录共同决定。
-
-两个机器人使用同一项目时，避免同时修改同一文件。Git 仓库、学习资料与 Codex 会话状态应分别备份。
-
-## GitHub 访问
-
-公开仓库 clone 不需要凭证。需要 EC2 推送时，使用实例专用凭证或只授权目标仓库的 deploy key，并通过 GitHub 官方公布的指纹验证主机密钥。早期的本机 SSH 私钥复制脚本已停用；不要覆盖已有 `~/.ssh/config` 或重复分发个人私钥。
+已有 `ec2-user` user service 是历史环境；不会自动迁移。见[加固说明](security.md)。旧脚本位于 [legacy](../legacy/README.md)，不得作为新部署入口。

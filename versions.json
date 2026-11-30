@@ -1,7 +1,9 @@
 {
-  "checked_on": "2026-10-12",
-  "integration_tested_on": "2026-09-30",
-  "cc-connect": "1.5.0",
+  "previous_runtime_checked_on": "2026-10-12",
+  "previous_integration_tested_on": "2026-09-30",
+  "cc_connect_source_checked_on": "2026-11-30",
+  "runtime_integration_verified": false,
+  "cc-connect": "1.5.4",
   "@anthropic-ai/claude-code": "2.1.285",
   "@openai/codex": "0.159.2",
   "node_major": 22
