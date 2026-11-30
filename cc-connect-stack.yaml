@@ -37,7 +37,7 @@ Parameters:
     Type: String
     Default: us-east-1
     AllowedPattern: '[a-z]{2}(-[a-z]+)+-[0-9]+'
-    Description: AWS region used by Claude Code to call Bedrock
+    Description: Bedrock Runtime source Region for both agents; must support all configured inference profiles
   # Robot models belong to the active providers in ~/.cc-connect/config.toml.
   # Codex has an isolated home and its own endpoint/credential configuration.
   # This template bootstraps the host; it does not provision bot app credentials.
@@ -52,8 +52,8 @@ Resources:
 
   InstanceRole:
     Type: AWS::IAM::Role
-    # Host management only; the bot service cannot reach IMDS. No secret or
-    # model access on this profile. This deployment does not use SSM parameters.
+    # SSM managed-node permissions plus scoped Bedrock Runtime access. Both
+    # bots (and their child processes) can use this role via IMDSv2.
     Properties:
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
@@ -79,6 +79,57 @@ Resources:
                   - ssm:GetParameterHistory
                 Resource:
                   - !Sub arn:${AWS::Partition}:ssm:*:*:parameter/*
+        - PolicyName: InvokeApprovedBedrockProfiles
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: InvokeProfilesFromConfiguredRegion
+                Effect: Allow
+                Action:
+                  - bedrock:GetInferenceProfile
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                Resource:
+                  - !Sub arn:${AWS::Partition}:bedrock:${BedrockRegion}:${AWS::AccountId}:inference-profile/global.openai.gpt-6.2-sol
+                  - !Sub arn:${AWS::Partition}:bedrock:${BedrockRegion}:${AWS::AccountId}:inference-profile/global.openai.gpt-6.2-astra
+                  - !Sub arn:${AWS::Partition}:bedrock:${BedrockRegion}:${AWS::AccountId}:inference-profile/us.anthropic.claude-opus-5-5
+                  - !Sub arn:${AWS::Partition}:bedrock:${BedrockRegion}:${AWS::AccountId}:inference-profile/us.anthropic.claude-haiku-4-5-20251001-v1:0
+              - Sid: InvokeCodexProfileTargets
+                Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                Resource:
+                  # Global CRIS checks both the source Region and regionless target.
+                  - !Sub arn:${AWS::Partition}:bedrock:${BedrockRegion}::foundation-model/openai.gpt-6.2-sol
+                  - !Sub arn:${AWS::Partition}:bedrock:${BedrockRegion}::foundation-model/openai.gpt-6.2-astra
+                  - !Sub arn:${AWS::Partition}:bedrock:::foundation-model/openai.gpt-6.2-sol
+                  - !Sub arn:${AWS::Partition}:bedrock:::foundation-model/openai.gpt-6.2-astra
+                Condition:
+                  ArnEquals:
+                    bedrock:InferenceProfileArn:
+                      - !Sub arn:${AWS::Partition}:bedrock:${BedrockRegion}:${AWS::AccountId}:inference-profile/global.openai.gpt-6.2-sol
+                      - !Sub arn:${AWS::Partition}:bedrock:${BedrockRegion}:${AWS::AccountId}:inference-profile/global.openai.gpt-6.2-astra
+              - Sid: InvokeClaudeProfileTargets
+                Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                Resource:
+                  # Let the US profiles determine eligible destination Regions.
+                  - !Sub arn:${AWS::Partition}:bedrock:*::foundation-model/anthropic.claude-opus-5-5
+                  - !Sub arn:${AWS::Partition}:bedrock:*::foundation-model/anthropic.claude-haiku-4-5-20251001-v1:0
+                Condition:
+                  ArnEquals:
+                    bedrock:InferenceProfileArn:
+                      - !Sub arn:${AWS::Partition}:bedrock:${BedrockRegion}:${AWS::AccountId}:inference-profile/us.anthropic.claude-opus-5-5
+                      - !Sub arn:${AWS::Partition}:bedrock:${BedrockRegion}:${AWS::AccountId}:inference-profile/us.anthropic.claude-haiku-4-5-20251001-v1:0
+              - Sid: InvokeThroughRegionalDefaultProject
+                Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                Resource: !Sub arn:${AWS::Partition}:bedrock:${BedrockRegion}:${AWS::AccountId}:project/default
 
   InstanceProfile:
     Type: AWS::IAM::InstanceProfile
@@ -168,7 +219,6 @@ Resources:
             /var/lib/cc-connect/workspaces/projects /var/lib/cc-connect/workspaces/research
           install -d -m 0755 /usr/local/libexec
           cat >/usr/local/libexec/cc-connect-preflight.py <<'PY'
-          import os
           import re
           import sys
           import tomllib
@@ -216,6 +266,22 @@ Resources:
                   and args.get("backend") == "app_server"
                   and args.get("app_server_url") == "stdio"
                   and args.get("codex_home") == str(root / "agents/codex"), "unsafe agent settings")
+              provider_name = "bedrock" if kind == "claudecode" else "amazon-bedrock-runtime"
+              providers = agent.get("providers", [])
+              require(args.get("provider") == provider_name and len(providers) == 1
+                      and providers[0].get("name") == provider_name
+                      and not args.get("env"), "expected native Bedrock provider")
+              provider = providers[0]
+              require(not any(provider.get(k) for k in
+                              ("api_key", "base_url", "endpoints", "thinking", "codex")),
+                      "Bedrock provider must not override credentials or endpoint")
+              env = provider.get("env", {})
+              if kind == "claudecode":
+                  require(env.get("CLAUDE_CODE_USE_BEDROCK") == "1"
+                          and not env.keys() - {"CLAUDE_CODE_USE_BEDROCK", "ANTHROPIC_SMALL_FAST_MODEL"},
+                          "Claude must use Bedrock Runtime with the service Region")
+              else:
+                  require(not env, "Codex must inherit the service AWS configuration")
               platforms = project.get("platforms", [])
               require(len(platforms) == 1 and platforms[0].get("type") == "feishu",
                       "each project must have exactly one Feishu platform")
@@ -239,9 +305,12 @@ Resources:
                   "expected Claude and Codex with distinct Feishu apps")
           require(codex.get("sandbox_mode") == "workspace-write"
                   and codex.get("approval_policy") == "never", "unsafe Codex settings")
-          for key in ("AWS_BEARER_TOKEN_BEDROCK", "CC_CODEX_BEDROCK_API_KEY"):
-              value = os.getenv(key, "")
-              require(value.strip() and "REPLACE_" not in value, "missing service credential " + key)
+          require(codex.get("model_provider") == "amazon-bedrock-runtime"
+                  and codex.get("web_search") == "disabled"
+                  and not codex.get("model_providers"),
+                  "Codex must use the built-in Bedrock Runtime provider without overrides")
+          require(not (root / "agents/codex/.env").exists(),
+                  "Codex .env is not used in instance role mode")
           PY
           chmod 0644 /usr/local/libexec/cc-connect-preflight.py
 
@@ -264,11 +333,16 @@ Resources:
           WorkingDirectory=/var/lib/cc-connect
           ExecStartPre=/usr/bin/python3.12 -I /usr/local/libexec/cc-connect-preflight.py
           ExecStart=/opt/cc-connect/node_modules/.bin/cc-connect --config /var/lib/cc-connect/.cc-connect/config.toml
-          EnvironmentFile=/etc/cc-connect.env
           Environment="HOME=/var/lib/cc-connect"
           Environment="PATH=/opt/cc-connect/node_modules/.bin:/usr/local/bin:/usr/bin:/bin"
           Environment="CODEX_HOME=/var/lib/cc-connect/.cc-connect/agents/codex"
-          Environment="AWS_REGION=${BedrockRegion}" "AWS_EC2_METADATA_DISABLED=true"
+          # Let the SDK chain reach the attached instance profile, not a shared
+          # profile, a token inherited from the manager, or a custom endpoint.
+          Environment="AWS_REGION=${BedrockRegion}" "AWS_DEFAULT_REGION=${BedrockRegion}"
+          Environment="AWS_CONFIG_FILE=/dev/null" "AWS_SHARED_CREDENTIALS_FILE=/dev/null"
+          UnsetEnvironment=AWS_BEARER_TOKEN_BEDROCK AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_SECURITY_TOKEN AWS_PROFILE AWS_DEFAULT_PROFILE AWS_EC2_METADATA_DISABLED
+          UnsetEnvironment=AWS_ROLE_ARN AWS_WEB_IDENTITY_TOKEN_FILE AWS_CONTAINER_CREDENTIALS_RELATIVE_URI AWS_CONTAINER_CREDENTIALS_FULL_URI AWS_ENDPOINT_URL AWS_ENDPOINT_URL_BEDROCK_RUNTIME AWS_EC2_METADATA_SERVICE_ENDPOINT
+          UnsetEnvironment=OPENAI_API_KEY OPENAI_BASE_URL ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BEDROCK_BASE_URL CLAUDE_CODE_SKIP_BEDROCK_AUTH CLAUDE_CODE_USE_MANTLE
           Environment="DISABLE_AUTOUPDATER=1"
           Environment="CC_LOG_FILE=/var/lib/cc-connect/.cc-connect/logs/cc-connect.log"
           Environment="CC_LOG_MAX_SIZE=10M"
@@ -284,7 +358,8 @@ Resources:
           ProtectControlGroups=yes
           RestrictSUIDSGID=yes
           InaccessiblePaths=-/var/lib/amazon/ssm -/var/log/amazon/ssm
-          IPAddressDeny=169.254.169.254/32 fd00:ec2::254/128
+          # The agents need IPv4 IMDSv2; keep the installer blocked above.
+          IPAddressDeny=fd00:ec2::254/128
           Restart=on-failure
           RestartSec=5
           KillMode=control-group
