@@ -10,37 +10,67 @@ Metadata:
       - docs/security.md
 
 Parameters:
+  AmiId:
+    Type: AWS::EC2::Image::Id
+    Description: Explicit tested cc-connect AMI from image-builder-stack.yaml in this account and Region
   InstanceType:
     Type: String
     Default: m8i.2xlarge
     Description: EC2 instance type (m8i.* is x86_64, same arch as t3 — no AMI change needed)
-  CcConnectVersion:
-    Type: String
-    Default: 1.5.4
-    AllowedValues: ['1.5.4']
-    Description: Reviewed cc-connect release with the Feishu card sender check.
-  ClaudeCodeVersion:
-    Type: String
-    Default: 2.1.285
-    AllowedPattern: '[0-9]+\.[0-9]+\.[0-9]+'
-    Description: '@anthropic-ai/claude-code npm version; verified 2026-09-30'
-  CodexVersion:
-    Type: String
-    Default: 0.159.2
-    AllowedPattern: '[0-9]+\.[0-9]+\.[0-9]+'
-    Description: '@openai/codex npm version to pin for the codex agent'
   VolumeSizeGiB:
     Type: Number
     Default: 50
+    MinValue: 20
     Description: Root EBS volume size in GiB
   BedrockRegion:
     Type: String
     Default: us-east-1
     AllowedPattern: '[a-z]{2}(-[a-z]+)+-[0-9]+'
     Description: Bedrock Runtime source Region for both agents; must support all configured inference profiles
-  # Robot models belong to the active providers in ~/.cc-connect/config.toml.
-  # Codex has an isolated home and its own endpoint/credential configuration.
-  # This template bootstraps the host; it does not provision bot app credentials.
+  EnableAgentCoreWebSearch:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Register AgentCore Web Search for both service-side agents and grant its IAM permission
+  AgentCoreWebSearchRegion:
+    Type: String
+    Default: us-east-1
+    AllowedValues: [us-east-1, us-east-2, us-west-2, ap-southeast-2, ap-northeast-1, eu-west-1]
+    Description: AgentCore Web Search API Region; independent from the EC2 and Bedrock Runtime Regions
+  ClaudeFeishuAppId:
+    Type: String
+    AllowedPattern: 'cli_[A-Za-z0-9_-]+'
+    Description: Feishu App ID for Claude Code
+  ClaudeFeishuAppSecretArn:
+    Type: String
+    AllowedPattern: 'arn:[a-z][a-z0-9-]*:secretsmanager:[a-z]{2}(-[a-z]+)+-[0-9]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+-[A-Za-z0-9]{6}'
+    Description: Full ARN of the Claude Code Feishu App Secret in this account and Region (not its value)
+  ClaudeFeishuAllowedOpenId:
+    Type: String
+    AllowedPattern: 'ou_[A-Za-z0-9_-]+'
+    Description: One authorized Feishu user open_id issued for the Claude Code App
+  ClaudeFeishuPrivateChatId:
+    Type: String
+    Default: ''
+    AllowedPattern: '(oc_[A-Za-z0-9_-]+)?'
+    Description: Optional Claude Code private chat ID for interactive cards. Never use a group ID.
+  CodexFeishuAppId:
+    Type: String
+    AllowedPattern: 'cli_[A-Za-z0-9_-]+'
+    Description: Feishu App ID for Codex
+  CodexFeishuAppSecretArn:
+    Type: String
+    AllowedPattern: 'arn:[a-z][a-z0-9-]*:secretsmanager:[a-z]{2}(-[a-z]+)+-[0-9]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+-[A-Za-z0-9]{6}'
+    Description: Full ARN of the Codex Feishu App Secret in this account and Region (not its value)
+  CodexFeishuAllowedOpenId:
+    Type: String
+    AllowedPattern: 'ou_[A-Za-z0-9_-]+'
+    Description: One authorized Feishu user open_id issued for the Codex App
+  CodexFeishuPrivateChatId:
+    Type: String
+    Default: ''
+    AllowedPattern: '(oc_[A-Za-z0-9_-]+)?'
+    Description: Optional Codex private chat ID for interactive cards. Never use a group ID.
   VpcId:
     Type: AWS::EC2::VPC::Id
     Description: VPC containing the selected subnet
@@ -48,12 +78,42 @@ Parameters:
     Type: AWS::EC2::Subnet::Id
     Description: Subnet with HTTPS egress, preferably private with NAT or equivalent egress
 
+Conditions:
+  UseAgentCoreWebSearch: !Equals [!Ref EnableAgentCoreWebSearch, 'true']
+
+Rules:
+  UseSeparateFeishuApps:
+    Assertions:
+      - Assert: !Not [!Equals [!Ref ClaudeFeishuAppId, !Ref CodexFeishuAppId]]
+        AssertDescription: Use a different Feishu App ID for each bot.
+      - Assert: !Not [!Equals [!Ref ClaudeFeishuAppSecretArn, !Ref CodexFeishuAppSecretArn]]
+        AssertDescription: Use a different Secrets Manager secret for each bot.
+      - Assert: !Not [!Equals [!Ref ClaudeFeishuAllowedOpenId, !Ref CodexFeishuAllowedOpenId]]
+        AssertDescription: Look up the allowed user's open_id separately in each Feishu App.
+
 Resources:
+
+  AgentCoreWebSearchPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Condition: UseAgentCoreWebSearch
+    # cfn-lint 1.50.1's bundled action list predates this API. IAM Access Analyzer
+    # and the AWS Service Authorization Reference recognize this exact action.
+    Metadata:
+      cfn-lint:
+        config:
+          ignore_checks: [W3037]
+    Properties:
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: bedrock-agentcore:InvokeWebSearch
+            Resource: !Sub arn:${AWS::Partition}:bedrock-agentcore:${AgentCoreWebSearchRegion}:aws:tool/web-search.v1
 
   InstanceRole:
     Type: AWS::IAM::Role
-    # SSM managed-node permissions plus scoped Bedrock Runtime access. Both
-    # bots (and their child processes) can use this role via IMDSv2.
+    # SSM managed-node permissions plus scoped Bedrock and Feishu secret access.
+    # Both bots and their child processes can use this role via IMDSv2.
     Properties:
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
@@ -64,6 +124,7 @@ Resources:
             Action: sts:AssumeRole
       ManagedPolicyArns:
         - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore
+        - !If [UseAgentCoreWebSearch, !Ref AgentCoreWebSearchPolicy, !Ref AWS::NoValue]
       Policies:
         - PolicyName: DenyParameterStoreReads
           PolicyDocument:
@@ -79,6 +140,20 @@ Resources:
                   - ssm:GetParameterHistory
                 Resource:
                   - !Sub arn:${AWS::Partition}:ssm:*:*:parameter/*
+        - PolicyName: ReadFeishuAppSecrets
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource:
+                  - !Ref ClaudeFeishuAppSecretArn
+                  - !Ref CodexFeishuAppSecretArn
+                Condition:
+                  StringEquals:
+                    aws:ResourceAccount: !Ref AWS::AccountId
+                    aws:RequestedRegion: !Ref AWS::Region
+                    secretsmanager:VersionStage: AWSCURRENT
         - PolicyName: InvokeApprovedBedrockProfiles
           PolicyDocument:
             Version: '2012-10-17'
@@ -148,16 +223,20 @@ Resources:
           FromPort: 443
           ToPort: 443
           CidrIp: 0.0.0.0/0
-          Description: HTTPS and WSS (SSM, Bedrock, Feishu, GitHub, npm)
+          Description: HTTPS and WSS (SSM, CloudFormation, Secrets Manager, Bedrock, AgentCore, Feishu)
       # SecurityGroupIngress intentionally omitted = no inbound rules
 
   Instance:
     Type: AWS::EC2::Instance
-    # Existing hosts need a separate migration; never treat UserData changes
-    # as an in-place migration. Snapshots must live outside the host.
+    # Keep site settings out of UserData: State Manager reapplies changes
+    # without an instance stop/start. Old AMIs need a separate migration.
+    CreationPolicy:
+      ResourceSignal:
+        Count: 1
+        Timeout: PT12M
     Properties:
       InstanceType: !Ref InstanceType
-      ImageId: '{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}'
+      ImageId: !Ref AmiId
       IamInstanceProfile: !Ref InstanceProfile
       SecurityGroupIds:
         - !Ref InstanceSG
@@ -185,198 +264,58 @@ Resources:
           #!/bin/bash
           set -euo pipefail
           umask 077
-          exec > >(tee -a /var/log/cc-connect-userdata.log) 2>&1
 
-          # AL2023 repository, not a third-party root shell bootstrap.
-          dnf install -y nodejs22 nodejs22-npm git jq python3.12
-          useradd --system --user-group --no-create-home \
-            --home-dir /var/lib/cc-connect --shell /sbin/nologin ccconnect
-          useradd --system --user-group --no-create-home \
-            --home-dir /nonexistent --shell /sbin/nologin ccconnect-install
-
-          # npm lifecycle programs run as a separate, unprivileged installer.
-          # Seal the installation before starting any process as ccconnect.
-          install -d -m 0755 -o ccconnect-install -g ccconnect-install /opt/cc-connect
-          systemd-run --wait --collect --pipe --uid=ccconnect-install \
-            -p UMask=0022 -p NoNewPrivileges=yes -p PrivateTmp=yes \
-            -p ProtectHome=yes -p ProtectSystem=strict \
-            -p ReadWritePaths=/opt/cc-connect \
-            -p 'IPAddressDeny=169.254.169.254/32 fd00:ec2::254/128' \
-            /usr/bin/env HOME=/opt/cc-connect /usr/bin/npm-22 \
-            install --prefix /opt/cc-connect --no-audit --no-fund --foreground-scripts \
-            --registry https://registry.npmjs.org \
-            @anthropic-ai/claude-code@${ClaudeCodeVersion} \
-            @openai/codex@${CodexVersion} cc-connect@${CcConnectVersion}
-          chown -hR root:root /opt/cc-connect
-          chmod -R go-w /opt/cc-connect
-          find /opt/cc-connect -type f -perm /6000 -exec chmod a-s {} +
-
-          install -d -m 0700 -o ccconnect -g ccconnect \
-            /var/lib/cc-connect /var/lib/cc-connect/.cc-connect \
-            /var/lib/cc-connect/.cc-connect/agents \
-            /var/lib/cc-connect/.cc-connect/agents/codex \
-            /var/lib/cc-connect/.cc-connect/logs /var/lib/cc-connect/workspaces \
-            /var/lib/cc-connect/workspaces/projects /var/lib/cc-connect/workspaces/research
-          install -d -m 0755 /usr/local/libexec
-          cat >/usr/local/libexec/cc-connect-preflight.py <<'PY'
-          import re
-          import sys
-          import tomllib
-          from pathlib import Path
-
-          BLOCKED = {
-              "shell", "show", "diff", "dir", "mode", "provider", "config",
-              "upgrade", "restart", "web", "commands", "cron", "timer",
-              "heartbeat", "bind", "workspace",
+          finish() {
+            rc=$?
+            set +e
+            /opt/aws/bin/cfn-signal -e "$rc" --stack '${AWS::StackName}' \
+              --resource Instance --region '${AWS::Region}'
+            signal_rc=$?
+            if (( rc != 0 )); then exit "$rc"; fi
+            exit "$signal_rc"
           }
+          trap finish EXIT
+          exec >>/var/log/cc-connect-userdata.log 2>&1
+          if ! test -r /opt/cc-connect/libexec/feishu-secrets-v1; then
+            echo 'AMI does not support the Feishu Secrets Manager deployment. Bake a new AMI.' >&2
+            exit 1
+          fi
 
-          def require(ok, message):
-              if not ok:
-                  sys.exit("cc-connect preflight: " + message)
-
-          def load(path):
-              try:
-                  return tomllib.loads(path.read_text(encoding="utf-8"))
-              except (OSError, ValueError):
-                  sys.exit("cc-connect preflight: cannot read or parse " + path.name)
-
-          root = Path.home() / ".cc-connect"
-          config = load(root / "config.toml")
-          codex = load(root / "agents/codex/config.toml")
-          for feature in ("bridge", "management", "webhook"):
-              require(not config.get(feature, {}).get("enabled"), feature + " must be disabled")
-          require(not config.get("hooks") and not config.get("commands"),
-                  "global hooks and custom commands must be absent")
-          projects = config.get("projects", [])
-          require(len(projects) == 2, "expected two Feishu projects")
-          apps, types = set(), set()
-          for project in projects:
-              required_commands = project.get("disabled_commands", [])
-              require(isinstance(required_commands, list)
-                      and BLOCKED.issubset(required_commands), "unsafe commands are not disabled")
-              require(not project.get("users") and not project.get("admin_from"),
-                      "project chat administrators and role overrides must be absent")
-              agent = project.get("agent", {})
-              kind = agent.get("type")
-              args = agent.get("options", {})
-              types.add(kind)
-              require(
-                  kind == "claudecode" and args.get("mode") == "default"
-                  or kind == "codex" and args.get("mode") == "auto-edit"
-                  and args.get("backend") == "app_server"
-                  and args.get("app_server_url") == "stdio"
-                  and args.get("codex_home") == str(root / "agents/codex"), "unsafe agent settings")
-              provider_name = "bedrock" if kind == "claudecode" else "amazon-bedrock-runtime"
-              providers = agent.get("providers", [])
-              require(args.get("provider") == provider_name and len(providers) == 1
-                      and providers[0].get("name") == provider_name
-                      and not args.get("env"), "expected native Bedrock provider")
-              provider = providers[0]
-              require(not any(provider.get(k) for k in
-                              ("api_key", "base_url", "endpoints", "thinking", "codex")),
-                      "Bedrock provider must not override credentials or endpoint")
-              env = provider.get("env", {})
-              if kind == "claudecode":
-                  require(env.get("CLAUDE_CODE_USE_BEDROCK") == "1"
-                          and not env.keys() - {"CLAUDE_CODE_USE_BEDROCK", "ANTHROPIC_SMALL_FAST_MODEL"},
-                          "Claude must use Bedrock Runtime with the service Region")
-              else:
-                  require(not env, "Codex must inherit the service AWS configuration")
-              platforms = project.get("platforms", [])
-              require(len(platforms) == 1 and platforms[0].get("type") == "feishu",
-                      "each project must have exactly one Feishu platform")
-              feishu = platforms[0].get("options", {})
-              require(re.fullmatch(r"ou_[A-Za-z0-9_-]+", str(feishu.get("allow_from", ""))),
-                      "allow_from must be a single App-specific open_id")
-              chat = str(feishu.get("allow_chat", ""))
-              require(chat == "deny-all-groups" or re.fullmatch(r"oc_[A-Za-z0-9_-]+", chat),
-                      "allow_chat must be the deny sentinel or the private chat ID")
-              require(not any(feishu.get(k) for k in
-                              ("group_only", "group_reply_all", "encrypt_key", "peer_bots"))
-                      and feishu.get("require_mention") is not False,
-                      "group broadcast, webhooks and peer bots must be off")
-              app = str(feishu.get("app_id", ""))
-              secret = feishu.get("app_secret")
-              require(re.fullmatch(r"cli_[A-Za-z0-9_-]+", app) and isinstance(secret, str)
-                      and secret.strip() and "REPLACE_" not in secret,
-                      "Feishu app credentials are incomplete")
-              apps.add(app)
-          require(types == {"claudecode", "codex"} and len(apps) == 2,
-                  "expected Claude and Codex with distinct Feishu apps")
-          require(codex.get("sandbox_mode") == "workspace-write"
-                  and codex.get("approval_policy") == "never", "unsafe Codex settings")
-          require(codex.get("model_provider") == "amazon-bedrock-runtime"
-                  and codex.get("web_search") == "disabled"
-                  and not codex.get("model_providers"),
-                  "Codex must use the built-in Bedrock Runtime provider without overrides")
-          require(not (root / "agents/codex/.env").exists(),
-                  "Codex .env is not used in instance role mode")
-          PY
-          chmod 0644 /usr/local/libexec/cc-connect-preflight.py
-
-          # Root-owned service. No bot credentials are provisioned by UserData.
-          cat >/etc/systemd/system/cc-connect.service <<'EOF'
-          [Unit]
-          Description=cc-connect Feishu bots
-          Wants=network-online.target
-          After=network-online.target
-          StartLimitIntervalSec=300
-          StartLimitBurst=5
-
-          [Service]
-          Type=simple
-          User=ccconnect
-          Group=ccconnect
-          UMask=0077
-          StateDirectory=cc-connect
-          StateDirectoryMode=0700
-          WorkingDirectory=/var/lib/cc-connect
-          ExecStartPre=/usr/bin/python3.12 -I /usr/local/libexec/cc-connect-preflight.py
-          ExecStart=/opt/cc-connect/node_modules/.bin/cc-connect --config /var/lib/cc-connect/.cc-connect/config.toml
-          Environment="HOME=/var/lib/cc-connect"
-          Environment="PATH=/opt/cc-connect/node_modules/.bin:/usr/local/bin:/usr/bin:/bin"
-          Environment="CODEX_HOME=/var/lib/cc-connect/.cc-connect/agents/codex"
-          # Let the SDK chain reach the attached instance profile, not a shared
-          # profile, a token inherited from the manager, or a custom endpoint.
-          Environment="AWS_REGION=${BedrockRegion}" "AWS_DEFAULT_REGION=${BedrockRegion}"
-          Environment="AWS_CONFIG_FILE=/dev/null" "AWS_SHARED_CREDENTIALS_FILE=/dev/null"
-          UnsetEnvironment=AWS_BEARER_TOKEN_BEDROCK AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_SECURITY_TOKEN AWS_PROFILE AWS_DEFAULT_PROFILE AWS_EC2_METADATA_DISABLED
-          UnsetEnvironment=AWS_ROLE_ARN AWS_WEB_IDENTITY_TOKEN_FILE AWS_CONTAINER_CREDENTIALS_RELATIVE_URI AWS_CONTAINER_CREDENTIALS_FULL_URI AWS_ENDPOINT_URL AWS_ENDPOINT_URL_BEDROCK_RUNTIME AWS_EC2_METADATA_SERVICE_ENDPOINT
-          UnsetEnvironment=OPENAI_API_KEY OPENAI_BASE_URL ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BEDROCK_BASE_URL CLAUDE_CODE_SKIP_BEDROCK_AUTH CLAUDE_CODE_USE_MANTLE
-          Environment="DISABLE_AUTOUPDATER=1"
-          Environment="CC_LOG_FILE=/var/lib/cc-connect/.cc-connect/logs/cc-connect.log"
-          Environment="CC_LOG_MAX_SIZE=10M"
-          Environment="CC_LOG_MAX_BACKUPS=2"
-          NoNewPrivileges=yes
-          CapabilityBoundingSet=
-          ProtectSystem=strict
-          ProtectHome=yes
-          ProtectProc=invisible
-          PrivateTmp=yes
-          ProtectKernelTunables=yes
-          ProtectKernelModules=yes
-          ProtectControlGroups=yes
-          RestrictSUIDSGID=yes
-          InaccessiblePaths=-/var/lib/amazon/ssm -/var/log/amazon/ssm
-          # The agents need IPv4 IMDSv2; keep the installer blocked above.
-          IPAddressDeny=fd00:ec2::254/128
-          Restart=on-failure
-          RestartSec=5
-          KillMode=control-group
-          TimeoutStopSec=45
-
-          [Install]
-          WantedBy=multi-user.target
-          EOF
-          chmod 0644 /etc/systemd/system/cc-connect.service
-          systemctl daemon-reload
-
-          echo "cc-connect host bootstrap complete; provision bot configuration before starting service"
+  HostConfiguration:
+    Type: AWS::SSM::Association
+    Properties:
+      Name: AWS-RunShellScript
+      AssociationName: !Ref AWS::StackName
+      Targets:
+        - Key: InstanceIds
+          Values: [!Ref Instance]
+      WaitForSuccessTimeoutSeconds: 600
+      Parameters:
+        executionTimeout: ['300']
+        commands:
+          - !Sub |
+            #!/bin/bash
+            set -euo pipefail
+            if ! test -r /opt/cc-connect/libexec/feishu-secrets-v1; then
+              echo 'AMI does not support the Feishu Secrets Manager deployment. Bake a new AMI.' >&2
+              exit 1
+            fi
+            /opt/cc-connect/libexec/configure-host \
+              '${BedrockRegion}' '${EnableAgentCoreWebSearch}' '${AgentCoreWebSearchRegion}' \
+              'arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:' \
+              '${ClaudeFeishuAppId}' '${ClaudeFeishuAppSecretArn}' '${ClaudeFeishuAllowedOpenId}' '${ClaudeFeishuPrivateChatId}' \
+              '${CodexFeishuAppId}' '${CodexFeishuAppSecretArn}' '${CodexFeishuAllowedOpenId}' '${CodexFeishuPrivateChatId}'
 
 Outputs:
+  AmiId:
+    Description: The pinned cc-connect AMI used by this host
+    Value: !Ref AmiId
   InstanceId:
     Description: EC2 instance ID (use this with SSM Session Manager)
     Value: !Ref Instance
+  HostAssociationId:
+    Description: State Manager association that applies the workload settings
+    Value: !GetAtt HostConfiguration.AssociationId
   ConnectCommand:
     Description: Command to open a Session Manager shell from your laptop
     Value: !Sub aws ssm start-session --target ${Instance} --region ${AWS::Region}

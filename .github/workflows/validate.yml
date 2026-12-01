@@ -17,12 +17,23 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: python -m pip install cfn-lint
-      - name: Validate template
-        run: cfn-lint cc-connect-stack.yaml
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: image/package-lock.json
+      - run: python -m pip install cfn-lint==1.50.1
+      - name: Validate CloudFormation templates
+        run: cfn-lint cc-connect-stack.yaml feishu-secrets-stack.yaml image-builder-stack.yaml
       - name: Validate scripts and configuration
         run: |
           python -m unittest discover -s tests -v
+          python -I image/feishu-preflight.test.py
           bash -n scripts/inspect-host.sh
-          shellcheck scripts/inspect-host.sh
+          shellcheck scripts/*.sh image/*.sh
           for script in legacy/*.sh; do bash -n "$script"; done
+      - name: Test Web Search MCP and the AWS SDK sign/credential paths offline
+        working-directory: image
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm test

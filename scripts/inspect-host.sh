@@ -28,9 +28,16 @@ import tomllib
 
 home = Path(sys.argv[1])
 packages = Path(sys.argv[2])
+image = Path("/opt/cc-connect")
+if (image / "source-revision").is_file():
+    print(json.dumps({"image_revision": (image / "source-revision").read_text().strip(),
+                      "al2023_release": (image / "al2023-release").read_text().strip()}))
 for name in ("cc-connect", "@anthropic-ai/claude-code", "@openai/codex"):
     try:
-        version = json.loads((packages / name / "package.json").read_text())["version"]
+        if name == "cc-connect" and (image / "bin/cc-connect").is_file():
+            version = json.loads((image / "versions.json").read_text())[name]
+        else:
+            version = json.loads((packages / name / "package.json").read_text())["version"]
     except (OSError, ValueError, KeyError):
         version = "unknown"
     print(json.dumps({"package": name, "installed_version": version}))
@@ -66,4 +73,13 @@ for path in paths:
             "plugins": sorted(data.get("plugins", {})),
         })
     print(json.dumps(summary, ensure_ascii=False))
+try:
+    claude = json.loads((home / ".claude.json").read_text())
+    search = claude.get("mcpServers", {}).get("agentcore-web-search", {})
+    registered = search.get("command") == str(image / "bin/cc-connect-agentcore-mcp")
+except FileNotFoundError:
+    registered = False
+except (OSError, ValueError, AttributeError):
+    registered = "unknown"
+print(json.dumps({"claude_managed_agentcore_search": registered}))
 PY

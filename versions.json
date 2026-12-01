@@ -4,6 +4,7 @@
   "cc_connect_source_checked_on": "2026-11-30",
   "runtime_integration_verified": false,
   "cc-connect": "1.5.4",
+  "cc_connect_linux_amd64_sha256": "2026b1ed95f923ca78e7c0cfed61cbbaad913c3607a9ea9943207d96e328f3af",
   "@anthropic-ai/claude-code": "2.1.285",
   "@openai/codex": "0.159.2",
   "node_major": 22
