@@ -1,0 +1,196 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Build and test one private AL2023 x86_64 cc-connect AMI; no workload role or bot credentials.
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+  com.aws.cloudformation.Context:
+    ref:
+      - docs/deployment.md
+      - docs/security.md
+
+Parameters:
+  BaseAmiId:
+    Type: AWS::EC2::Image::Id
+    Description: Exact AWS-owned AL2023 x86_64 standard AMI in this Region
+  Al2023Release:
+    Type: String
+    AllowedPattern: '2023\.[0-9]+\.[0-9]{8}'
+    Description: Exact AL2023 repository snapshot matching the base AMI, without the AMI build suffix
+  ReleaseVersion:
+    Type: String
+    AllowedPattern: '(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
+    Description: Immutable Image Builder x.y.z version; increment for a changed bundle or base AMI
+  SourceRevision:
+    Type: String
+    AllowedPattern: '[0-9a-f]{40}'
+    Description: Full Git SHA from which the bundle was archived
+  BundleBucket:
+    Type: String
+    MinLength: 3
+    MaxLength: 63
+    AllowedPattern: '[a-z0-9][a-z0-9.-]*[a-z0-9]'
+    Description: Existing private S3 bucket in this account and Region (use SSE-S3)
+  BundleKey:
+    Type: String
+    AllowedPattern: '[A-Za-z0-9][A-Za-z0-9._/-]*\.tar\.gz'
+    MaxLength: 512
+    Description: Release-specific S3 object key for the Git archive
+  BundleSha256:
+    Type: String
+    AllowedPattern: '[0-9a-f]{64}'
+    Description: Hex SHA-256 of the exact uploaded bundle
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  SubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: Subnet with IPv4 HTTPS egress to Image Builder, SSM, S3, AL2023, npm and GitHub
+
+Resources:
+  BuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/EC2InstanceProfileForImageBuilder
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: ReadReleaseBundle
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub arn:${AWS::Partition}:s3:::${BundleBucket}/${BundleKey}
+                Condition:
+                  StringEquals:
+                    s3:ResourceAccount: !Ref AWS::AccountId
+              # AmazonSSMManagedInstanceCore otherwise grants Parameter Store reads.
+              - Effect: Deny
+                Action:
+                  - ssm:GetParameter
+                  - ssm:GetParameters
+                  - ssm:GetParametersByPath
+                  - ssm:GetParameterHistory
+                Resource: !Sub arn:${AWS::Partition}:ssm:*:*:parameter/*
+
+  BuildProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref BuildRole]
+
+  BuildSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: cc-connect image build and test hosts - no inbound
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: HTTPS to AWS services and pinned software sources
+
+  BuildInfrastructure:
+    Type: AWS::ImageBuilder::InfrastructureConfiguration
+    Properties:
+      Name: !Sub ${AWS::StackName}-infra
+      InstanceProfileName: !Ref BuildProfile
+      InstanceTypes: [m6i.large, m7i.large, m5.large]
+      SubnetId: !Ref SubnetId
+      SecurityGroupIds: [!Ref BuildSecurityGroup]
+      TerminateInstanceOnFailure: true
+      InstanceMetadataOptions:
+        HttpTokens: required
+        HttpPutResponseHopLimit: 1
+      ResourceTags:
+        Workload: cc-connect-image-builder
+
+  BakeComponent:
+    Type: AWS::ImageBuilder::Component
+    Properties:
+      Name: !Sub ${AWS::StackName}-bake
+      Platform: Linux
+      Version: !Ref ReleaseVersion
+      Data: !Sub |
+        name: BakeCcConnect
+        description: Install, seal, and test the pinned cc-connect release.
+        schemaVersion: '1.0'
+        phases:
+          - name: build
+            steps:
+              - name: InstallPinnedRelease
+                action: ExecuteBash
+                inputs:
+                  commands:
+                    - |
+                      set -euo pipefail
+                      umask 077
+                      stage=$(mktemp -d /var/tmp/cc-connect-bundle.XXXXXX)
+                      trap 'rm -rf -- "$stage"' EXIT
+                      aws s3 cp --only-show-errors --region '${AWS::Region}' \
+                        's3://${BundleBucket}/${BundleKey}' "$stage/bundle.tar.gz"
+                      printf '%s  %s\n' '${BundleSha256}' "$stage/bundle.tar.gz" | sha256sum -c -
+                      tar -xzf "$stage/bundle.tar.gz" --no-same-owner --no-same-permissions -C "$stage"
+                      /bin/bash "$stage/image/install.sh" '${Al2023Release}' '${SourceRevision}'
+          - name: validate
+            steps:
+              - name: ValidateBakedHost
+                action: ExecuteBash
+                inputs:
+                  commands:
+                    - /opt/cc-connect/libexec/smoke-test
+          - name: test
+            steps:
+              - name: TestFreshAmi
+                action: ExecuteBash
+                inputs:
+                  commands:
+                    - /opt/cc-connect/libexec/smoke-test
+
+  Recipe:
+    Type: AWS::ImageBuilder::ImageRecipe
+    Properties:
+      Name: !Sub ${AWS::StackName}-recipe
+      Version: !Ref ReleaseVersion
+      ParentImage: !Ref BaseAmiId
+      Components:
+        - ComponentArn: !Ref BakeComponent
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            VolumeSize: 20
+            VolumeType: gp3
+            Encrypted: true
+            DeleteOnTermination: true
+
+  Image:
+    Type: AWS::ImageBuilder::Image
+    # Preserve the previous AMI release for rollbacks. Clean up unused images and snapshots explicitly.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      ImageRecipeArn: !Ref Recipe
+      InfrastructureConfigurationArn: !Ref BuildInfrastructure
+      ImageTestsConfiguration:
+        ImageTestsEnabled: true
+      Tags:
+        Workload: cc-connect
+        SourceRevision: !Ref SourceRevision
+        BuildRelease: !Ref ReleaseVersion
+        BaseAmiId: !Ref BaseAmiId
+        Al2023Release: !Ref Al2023Release
+        BundleSha256: !Ref BundleSha256
+
+Outputs:
+  AmiId:
+    Description: Tested private AMI ID to pass as AmiId to cc-connect-stack.yaml in this Region
+    Value: !GetAtt Image.ImageId
+  ImageBuildVersionArn:
+    Value: !Ref Image

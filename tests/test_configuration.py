@@ -12,6 +12,8 @@ from cfnlint.decode import decode
 
 ROOT = Path(__file__).resolve().parents[1]
 TEMPLATE = ROOT / "cc-connect-stack.yaml"
+IMAGE = ROOT / "image"
+UNIT = IMAGE / "cc-connect.service"
 
 
 def read_template():
@@ -23,23 +25,31 @@ def get_userdata(template):
 
 
 class ConfigurationTests(unittest.TestCase):
-    def test_version_manifest_matches_bootstrap_and_readme(self):
+    def test_version_manifest_matches_image_lock_and_readme(self):
         versions = json.loads((ROOT / "versions.json").read_text())
-        template, errors = read_template()
-        self.assertFalse(errors)
+        package = json.loads((IMAGE / "package.json").read_text())
+        lock = json.loads((IMAGE / "package-lock.json").read_text())
         readme = (ROOT / "README.md").read_text()
-        userdata = get_userdata(template)
-        for package, parameter in {
-            "cc-connect": "CcConnectVersion",
-            "@anthropic-ai/claude-code": "ClaudeCodeVersion",
-            "@openai/codex": "CodexVersion",
-        }.items():
-            self.assertEqual(template["Parameters"][parameter]["Default"], versions[package])
-            self.assertIn(f"{package}@${{{parameter}}}", userdata)
-            self.assertIn(f"`{versions[package]}`", readme)
-        self.assertEqual(template["Parameters"]["CcConnectVersion"]["AllowedValues"],
-                         [versions["cc-connect"]])
-        self.assertIn(f"nodejs{versions['node_major']}-npm", userdata)
+        self.assertEqual(lock["packages"][""]["dependencies"], package["dependencies"])
+        for name in ("@anthropic-ai/claude-code", "@openai/codex"):
+            self.assertEqual(package["dependencies"][name], versions[name])
+            self.assertEqual(lock["packages"][f"node_modules/{name}"]["version"], versions[name])
+            self.assertIn("linux", lock["packages"][f"node_modules/{name}-linux-x64"]["os"])
+            self.assertIn("x64", lock["packages"][f"node_modules/{name}-linux-x64"]["cpu"])
+        for name, spec in package["dependencies"].items():
+            self.assertRegex(spec, r"^\d+\.\d+\.\d+$", name)
+        for name, entry in lock["packages"].items():
+            if name:
+                self.assertTrue(entry["resolved"].startswith("https://registry.npmjs.org/"), name)
+                self.assertTrue(entry["integrity"].startswith("sha512-"), name)
+        for name in ("cc-connect", "@anthropic-ai/claude-code", "@openai/codex"):
+            self.assertIn(f"`{versions[name]}`", readme)
+        self.assertRegex(versions["cc_connect_linux_amd64_sha256"], r"^[a-f0-9]{64}$")
+        installer = (IMAGE / "install.sh").read_text()
+        self.assertIn(f"nodejs{versions['node_major']}-npm", installer)
+        self.assertIn('dnf --releasever="$repo_release"', installer)
+        self.assertIn('cc_connect_linux_amd64_sha256', installer)
+        self.assertIn("sha256sum -c", installer)
         self.assertIn(versions["previous_runtime_checked_on"], readme)
         self.assertIn(versions["previous_integration_tested_on"], readme)
 
@@ -47,7 +57,7 @@ class ConfigurationTests(unittest.TestCase):
         cc = tomllib.loads((ROOT / "examples/cc-connect.example.toml").read_text())
         codex = tomllib.loads((ROOT / "examples/codex.example.toml").read_text())
         template, _ = read_template()
-        userdata = get_userdata(template)
+        unit = UNIT.read_text()
         users, models = [], set()
         for project in cc["projects"]:
             agent = project["agent"]
@@ -71,7 +81,7 @@ class ConfigurationTests(unittest.TestCase):
                 self.assertEqual(options["backend"], "app_server")
                 self.assertEqual(options["app_server_url"], "stdio")
                 self.assertEqual(options["mode"], "auto-edit")
-                self.assertIn(f'Environment="CODEX_HOME={options["codex_home"]}"', userdata)
+                self.assertIn(f'Environment="CODEX_HOME={options["codex_home"]}"', unit)
                 self.assertNotEqual(options["codex_home"], "/home/ec2-user/.codex")
                 self.assertFalse(active[0].get("env"))
             else:
@@ -126,6 +136,8 @@ class ConfigurationTests(unittest.TestCase):
         props = resources["Instance"]["Properties"]
         self.assertNotIn("KeyName", props)
         self.assertEqual(props["IamInstanceProfile"], {"Ref": "InstanceProfile"})
+        self.assertEqual(props["ImageId"], {"Ref": "AmiId"})
+        self.assertNotIn("Default", template["Parameters"]["AmiId"])
         self.assertEqual(resources["InstanceProfile"]["Properties"]["Roles"], [{"Ref": "InstanceRole"}])
         self.assertEqual(props["MetadataOptions"]["HttpTokens"], "required")
         self.assertEqual(props["MetadataOptions"]["HttpPutResponseHopLimit"], 1)
@@ -146,23 +158,27 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(statement["Resource"],
                          [{"Fn::Sub": "arn:${AWS::Partition}:ssm:*:*:parameter/*"}])
         userdata = get_userdata(template)
-        self.assertLess(len(userdata.encode()), 16 * 1024)
+        self.assertLess(len(userdata.encode()), 2048)
+        self.assertEqual(resources["Instance"]["CreationPolicy"]["ResourceSignal"]["Count"], 1)
+        self.assertIn("/opt/aws/bin/cfn-signal", userdata)
+        self.assertIn("/opt/cc-connect/libexec/configure-host", userdata)
+        self.assertNotRegex(userdata, r"\b(?:dnf|npm|curl|wget|pip)\b")
+        self.assertNotIn("systemctl start", userdata)
         result = subprocess.run(["/bin/bash", "-n"], input=userdata, text=True,
                                 capture_output=True, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
-        unit = userdata.split("cat >/etc/systemd/system/cc-connect.service <<'EOF'\n", 1)[1]
-        unit = unit.split("\nEOF", 1)[0].splitlines()
+        unit = UNIT.read_text().splitlines()
         for directive in (
             "User=ccconnect",
             "NoNewPrivileges=yes",
             "ProtectHome=yes",
             "ProtectSystem=strict",
             "IPAddressDeny=fd00:ec2::254/128",
-            'Environment="AWS_REGION=${BedrockRegion}" "AWS_DEFAULT_REGION=${BedrockRegion}"',
+            "EnvironmentFile=/etc/cc-connect/runtime.env",
             'Environment="AWS_CONFIG_FILE=/dev/null" "AWS_SHARED_CREDENTIALS_FILE=/dev/null"',
+            'Environment="AWS_EC2_METADATA_V1_DISABLED=true"',
         ):
             self.assertIn(directive, unit)
-        self.assertFalse(any(line.startswith("EnvironmentFile=") for line in unit))
         self.assertFalse(any(line.startswith("IPAddressDeny=") and "169.254.169.254" in line
                              for line in unit))
         self.assertFalse(any(line.startswith("Environment=") and "AWS_EC2_METADATA_DISABLED" in line
@@ -170,17 +186,18 @@ class ConfigurationTests(unittest.TestCase):
         unset = {key for line in unit if line.startswith("UnsetEnvironment=")
                  for key in line.split("=", 1)[1].split()}
         self.assertTrue({"AWS_BEARER_TOKEN_BEDROCK", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
-                         "AWS_SESSION_TOKEN", "AWS_PROFILE", "AWS_EC2_METADATA_DISABLED"} <= unset)
-        self.assertIn("--uid=ccconnect-install", userdata)
-        self.assertIn("-p 'IPAddressDeny=169.254.169.254/32 fd00:ec2::254/128'", userdata)
+                         "AWS_SESSION_TOKEN", "AWS_PROFILE", "AWS_EC2_METADATA_DISABLED",
+                         "AWS_ENDPOINT_URL_BEDROCK_AGENTCORE", "AWS_EC2_METADATA_SERVICE_ENDPOINT"} <= unset)
+        installer = (IMAGE / "install.sh").read_text()
+        self.assertIn("--uid=ccconnect-install", installer)
+        self.assertIn("-p 'IPAddressDeny=169.254.169.254/32 fd00:ec2::254/128'", installer)
+        self.assertIn("--ignore-scripts", installer)
         self.assertNotIn("aws ssm get-parameter", userdata)
         self.assertNotIn(" | bash", userdata)
         self.assertNotIn("/etc/profile.d", userdata)
 
     def test_preflight_fails_closed_without_echoing_secrets(self):
-        template, _ = read_template()
-        userdata = get_userdata(template)
-        preflight = userdata.split("cc-connect-preflight.py <<'PY'\n", 1)[1].split("\nPY", 1)[0]
+        preflight = str(IMAGE / "cc-connect-preflight.py")
         cc_example = (ROOT / "examples/cc-connect.example.toml").read_text()
         codex_example = (ROOT / "examples/codex.example.toml").read_text()
         with tempfile.TemporaryDirectory() as temp:
@@ -240,14 +257,14 @@ class ConfigurationTests(unittest.TestCase):
                 with self.subTest(label=label):
                     (root / "config.toml").write_text(value)
                     (codex_home / "config.toml").write_text(agent)
-                    result = subprocess.run([sys.executable, "-I", "-c", preflight],
+                    result = subprocess.run([sys.executable, "-I", preflight],
                                             capture_output=True, text=True, env=child_env)
                     self.assertEqual(result.returncode == 0, allowed, result.stderr)
                     self.assertNotIn("NOT_FOR_OUTPUT", result.stdout + result.stderr)
             (root / "config.toml").write_text(config)
             (codex_home / "config.toml").write_text(codex_example)
             (codex_home / ".env").write_text("AWS_BEARER_TOKEN_BEDROCK=NOT_FOR_OUTPUT\n")
-            result = subprocess.run([sys.executable, "-I", "-c", preflight],
+            result = subprocess.run([sys.executable, "-I", preflight],
                                     capture_output=True, text=True, env=env)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("Codex .env is not used", result.stderr)

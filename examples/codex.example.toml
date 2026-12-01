@@ -1,5 +1,6 @@
-# Copy to /var/lib/cc-connect/.cc-connect/agents/codex/config.toml; owner ccconnect, mode 0600.
+# The AMI seeds this file in the service account's CODEX_HOME on first boot.
 # cc-connect owns the selected model. Do not duplicate it here.
+# Codex's hosted web search stays off; configure-host manages the AgentCore MCP separately.
 model_provider = "amazon-bedrock-runtime"
 web_search = "disabled"
 sandbox_mode = "workspace-write"

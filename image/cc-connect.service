@@ -1,0 +1,50 @@
+[Unit]
+Description=cc-connect Feishu bots
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=ccconnect
+Group=ccconnect
+UMask=0077
+StateDirectory=cc-connect
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/cc-connect
+ExecStartPre=/usr/bin/python3.12 -I /opt/cc-connect/libexec/cc-connect-preflight.py
+ExecStart=/opt/cc-connect/bin/cc-connect --config /var/lib/cc-connect/.cc-connect/config.toml
+Environment="HOME=/var/lib/cc-connect"
+Environment="PATH=/opt/cc-connect/bin:/opt/cc-connect/node_modules/.bin:/usr/local/bin:/usr/bin:/bin"
+Environment="CODEX_HOME=/var/lib/cc-connect/.cc-connect/agents/codex"
+# Root-owned file set at deployment; holds Region settings only.
+EnvironmentFile=/etc/cc-connect/runtime.env
+Environment="AWS_CONFIG_FILE=/dev/null" "AWS_SHARED_CREDENTIALS_FILE=/dev/null"
+Environment="AWS_EC2_METADATA_V1_DISABLED=true"
+UnsetEnvironment=AWS_BEARER_TOKEN_BEDROCK AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_SECURITY_TOKEN AWS_PROFILE AWS_DEFAULT_PROFILE AWS_EC2_METADATA_DISABLED
+UnsetEnvironment=AWS_ROLE_ARN AWS_WEB_IDENTITY_TOKEN_FILE AWS_CONTAINER_CREDENTIALS_RELATIVE_URI AWS_CONTAINER_CREDENTIALS_FULL_URI AWS_ENDPOINT_URL AWS_ENDPOINT_URL_BEDROCK_RUNTIME AWS_ENDPOINT_URL_BEDROCK_AGENTCORE AWS_EC2_METADATA_SERVICE_ENDPOINT AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE
+UnsetEnvironment=OPENAI_API_KEY OPENAI_BASE_URL ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BEDROCK_BASE_URL CLAUDE_CODE_SKIP_BEDROCK_AUTH CLAUDE_CODE_USE_MANTLE
+Environment="DISABLE_AUTOUPDATER=1"
+Environment="CC_LOG_FILE=/var/lib/cc-connect/.cc-connect/logs/cc-connect.log"
+Environment="CC_LOG_MAX_SIZE=10M"
+Environment="CC_LOG_MAX_BACKUPS=2"
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+InaccessiblePaths=-/var/lib/amazon/ssm -/var/log/amazon/ssm
+IPAddressDeny=fd00:ec2::254/128
+Restart=on-failure
+RestartSec=5
+KillMode=control-group
+TimeoutStopSec=45
+
+[Install]
+WantedBy=multi-user.target

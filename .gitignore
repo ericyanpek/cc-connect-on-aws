@@ -34,6 +34,7 @@ known_hosts
 
 # CloudFormation packaged artifacts (if you ever use `aws cloudformation package`)
 packaged-*.yaml
+cc-connect-*.tar.gz
 
 # Build / dependency artifacts (if scripts grow into something more)
 node_modules/
