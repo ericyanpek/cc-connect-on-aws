@@ -8,7 +8,7 @@ if [[ $# != 3 || $EUID != 0 || ! $1 =~ ^[a-z]{2}(-[a-z]+)+-[0-9]+$ ]]; then
 fi
 cd /
 # runuser plus a minimal environment avoids reading administrator or desktop configuration.
-runuser -u ccconnect -- /usr/bin/env -i HOME=/var/lib/cc-connect PATH=/usr/bin:/bin \
+/usr/sbin/runuser -u ccconnect -- /usr/bin/env -i HOME=/var/lib/cc-connect PATH=/usr/bin:/bin \
   /usr/bin/python3.12 -I /opt/cc-connect/libexec/configure-agents.py "$2" "$3"
 
 install -d -m 0755 /etc/cc-connect

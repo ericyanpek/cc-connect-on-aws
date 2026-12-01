@@ -18,7 +18,7 @@ bundle_dir=$(dirname -- "$source_dir")
 prefix=/opt/cc-connect
 
 dnf --releasever="$repo_release" -y install nodejs22 nodejs22-npm git jq python3.12 \
-  aws-cfn-bootstrap findutils tar gzip
+  aws-cfn-bootstrap findutils util-linux shadow-utils tar gzip
 useradd --system --user-group --no-create-home \
   --home-dir /var/lib/cc-connect --shell /sbin/nologin ccconnect
 useradd --system --user-group --no-create-home \

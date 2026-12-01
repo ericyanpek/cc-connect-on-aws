@@ -186,7 +186,7 @@ aws ssm start-session --target "$INSTANCE_ID" --region us-east-1
 # 使用本机 AWS CLI 当前 profile 执行只读检查
 python3 scripts/ssm-run.py scripts/inspect-host.sh --region us-east-1 --stack cc-connect-hardened
 
-# 本地校验，需要 Python 3.11+ 和 cfn-lint
+# 本地校验，需要 Python 3.11+、cfn-lint、ShellCheck 和 Node.js 22
 python3 -m unittest discover -s tests -v
 cfn-lint cc-connect-stack.yaml image-builder-stack.yaml
 shellcheck scripts/inspect-host.sh image/*.sh

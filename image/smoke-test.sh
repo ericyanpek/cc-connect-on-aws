@@ -21,10 +21,13 @@ fi
 home=$(mktemp -d /var/tmp/cc-connect-smoke.XXXXXX)
 trap 'rm -rf -- "$home"' EXIT
 chown ccconnect:ccconnect "$home"
+cd "$home"
 as_bot() {
-  runuser -u ccconnect -- /usr/bin/env -i HOME="$home" PATH="$PATH" \
+  /usr/sbin/runuser -u ccconnect -- /usr/bin/env -i HOME="$home" PATH="$PATH" \
     CODEX_HOME="$home/.cc-connect/agents/codex" AWS_EC2_METADATA_DISABLED=true \
-    DISABLE_AUTOUPDATER=1 "$@"
+    AWS_REGION=us-east-1 AWS_DEFAULT_REGION=us-east-1 AWS_CONFIG_FILE=/dev/null \
+    AWS_SHARED_CREDENTIALS_FILE=/dev/null \
+    CLAUDE_CODE_USE_BEDROCK=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 "$@"
 }
 versions="$prefix/versions.json"
 cc_version=$(jq -er '."cc-connect"' "$versions")
@@ -37,5 +40,6 @@ node_major=$(jq -er '.node_major' "$versions")
 [[ $(as_bot timeout 30 claude --version) == "$claude_version "* ]]
 as_bot python3.12 -I "$prefix/libexec/configure-agents.py" true us-east-1
 as_bot timeout 30 codex mcp get agentcore-web-search
+as_bot timeout 30 claude mcp get agentcore-web-search
 as_bot node-22 --test "$prefix/web-search.test.mjs"
 echo 'Baked cc-connect image passed CLI and offline Web Search MCP smoke tests.'
