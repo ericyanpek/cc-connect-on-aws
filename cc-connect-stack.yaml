@@ -37,9 +37,40 @@ Parameters:
     Default: us-east-1
     AllowedValues: [us-east-1, us-east-2, us-west-2, ap-southeast-2, ap-northeast-1, eu-west-1]
     Description: AgentCore Web Search API Region; independent from the EC2 and Bedrock Runtime Regions
-  # Robot models belong to the active providers in ~/.cc-connect/config.toml.
-  # Codex has an isolated home and its own endpoint/credential configuration.
-  # This template bootstraps the host; it does not provision bot app credentials.
+  ClaudeFeishuAppId:
+    Type: String
+    AllowedPattern: 'cli_[A-Za-z0-9_-]+'
+    Description: Feishu App ID for Claude Code
+  ClaudeFeishuAppSecretArn:
+    Type: String
+    AllowedPattern: 'arn:[a-z][a-z0-9-]*:secretsmanager:[a-z]{2}(-[a-z]+)+-[0-9]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+-[A-Za-z0-9]{6}'
+    Description: Full ARN of the Claude Code Feishu App Secret in this account and Region (not its value)
+  ClaudeFeishuAllowedOpenId:
+    Type: String
+    AllowedPattern: 'ou_[A-Za-z0-9_-]+'
+    Description: One authorized Feishu user open_id issued for the Claude Code App
+  ClaudeFeishuPrivateChatId:
+    Type: String
+    Default: ''
+    AllowedPattern: '(oc_[A-Za-z0-9_-]+)?'
+    Description: Optional Claude Code private chat ID for interactive cards. Never use a group ID.
+  CodexFeishuAppId:
+    Type: String
+    AllowedPattern: 'cli_[A-Za-z0-9_-]+'
+    Description: Feishu App ID for Codex
+  CodexFeishuAppSecretArn:
+    Type: String
+    AllowedPattern: 'arn:[a-z][a-z0-9-]*:secretsmanager:[a-z]{2}(-[a-z]+)+-[0-9]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+-[A-Za-z0-9]{6}'
+    Description: Full ARN of the Codex Feishu App Secret in this account and Region (not its value)
+  CodexFeishuAllowedOpenId:
+    Type: String
+    AllowedPattern: 'ou_[A-Za-z0-9_-]+'
+    Description: One authorized Feishu user open_id issued for the Codex App
+  CodexFeishuPrivateChatId:
+    Type: String
+    Default: ''
+    AllowedPattern: '(oc_[A-Za-z0-9_-]+)?'
+    Description: Optional Codex private chat ID for interactive cards. Never use a group ID.
   VpcId:
     Type: AWS::EC2::VPC::Id
     Description: VPC containing the selected subnet
@@ -49,6 +80,16 @@ Parameters:
 
 Conditions:
   UseAgentCoreWebSearch: !Equals [!Ref EnableAgentCoreWebSearch, 'true']
+
+Rules:
+  UseSeparateFeishuApps:
+    Assertions:
+      - Assert: !Not [!Equals [!Ref ClaudeFeishuAppId, !Ref CodexFeishuAppId]]
+        AssertDescription: Use a different Feishu App ID for each bot.
+      - Assert: !Not [!Equals [!Ref ClaudeFeishuAppSecretArn, !Ref CodexFeishuAppSecretArn]]
+        AssertDescription: Use a different Secrets Manager secret for each bot.
+      - Assert: !Not [!Equals [!Ref ClaudeFeishuAllowedOpenId, !Ref CodexFeishuAllowedOpenId]]
+        AssertDescription: Look up the allowed user's open_id separately in each Feishu App.
 
 Resources:
 
@@ -71,8 +112,8 @@ Resources:
 
   InstanceRole:
     Type: AWS::IAM::Role
-    # SSM managed-node permissions plus scoped Bedrock Runtime access. Both
-    # bots (and their child processes) can use this role via IMDSv2.
+    # SSM managed-node permissions plus scoped Bedrock and Feishu secret access.
+    # Both bots and their child processes can use this role via IMDSv2.
     Properties:
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
@@ -99,6 +140,20 @@ Resources:
                   - ssm:GetParameterHistory
                 Resource:
                   - !Sub arn:${AWS::Partition}:ssm:*:*:parameter/*
+        - PolicyName: ReadFeishuAppSecrets
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource:
+                  - !Ref ClaudeFeishuAppSecretArn
+                  - !Ref CodexFeishuAppSecretArn
+                Condition:
+                  StringEquals:
+                    aws:ResourceAccount: !Ref AWS::AccountId
+                    aws:RequestedRegion: !Ref AWS::Region
+                    secretsmanager:VersionStage: AWSCURRENT
         - PolicyName: InvokeApprovedBedrockProfiles
           PolicyDocument:
             Version: '2012-10-17'
@@ -168,13 +223,13 @@ Resources:
           FromPort: 443
           ToPort: 443
           CidrIp: 0.0.0.0/0
-          Description: HTTPS and WSS (SSM, CloudFormation, Bedrock, AgentCore, Feishu)
+          Description: HTTPS and WSS (SSM, CloudFormation, Secrets Manager, Bedrock, AgentCore, Feishu)
       # SecurityGroupIngress intentionally omitted = no inbound rules
 
   Instance:
     Type: AWS::EC2::Instance
-    # Existing hosts need a separate migration; never treat UserData changes
-    # as an in-place migration. Snapshots must live outside the host.
+    # Keep site settings out of UserData: State Manager reapplies changes
+    # without an instance stop/start. Old AMIs need a separate migration.
     CreationPolicy:
       ResourceSignal:
         Count: 1
@@ -221,8 +276,35 @@ Resources:
           }
           trap finish EXIT
           exec >>/var/log/cc-connect-userdata.log 2>&1
-          /opt/cc-connect/libexec/configure-host \
-            '${BedrockRegion}' '${EnableAgentCoreWebSearch}' '${AgentCoreWebSearchRegion}'
+          if ! test -r /opt/cc-connect/libexec/feishu-secrets-v1; then
+            echo 'AMI does not support the Feishu Secrets Manager deployment. Bake a new AMI.' >&2
+            exit 1
+          fi
+
+  HostConfiguration:
+    Type: AWS::SSM::Association
+    Properties:
+      Name: AWS-RunShellScript
+      AssociationName: !Ref AWS::StackName
+      Targets:
+        - Key: InstanceIds
+          Values: [!Ref Instance]
+      WaitForSuccessTimeoutSeconds: 600
+      Parameters:
+        executionTimeout: ['300']
+        commands:
+          - !Sub |
+            #!/bin/bash
+            set -euo pipefail
+            if ! test -r /opt/cc-connect/libexec/feishu-secrets-v1; then
+              echo 'AMI does not support the Feishu Secrets Manager deployment. Bake a new AMI.' >&2
+              exit 1
+            fi
+            /opt/cc-connect/libexec/configure-host \
+              '${BedrockRegion}' '${EnableAgentCoreWebSearch}' '${AgentCoreWebSearchRegion}' \
+              'arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:' \
+              '${ClaudeFeishuAppId}' '${ClaudeFeishuAppSecretArn}' '${ClaudeFeishuAllowedOpenId}' '${ClaudeFeishuPrivateChatId}' \
+              '${CodexFeishuAppId}' '${CodexFeishuAppSecretArn}' '${CodexFeishuAllowedOpenId}' '${CodexFeishuPrivateChatId}'
 
 Outputs:
   AmiId:
@@ -231,6 +313,9 @@ Outputs:
   InstanceId:
     Description: EC2 instance ID (use this with SSM Session Manager)
     Value: !Ref Instance
+  HostAssociationId:
+    Description: State Manager association that applies the workload settings
+    Value: !GetAtt HostConfiguration.AssociationId
   ConnectCommand:
     Description: Command to open a Session Manager shell from your laptop
     Value: !Sub aws ssm start-session --target ${Instance} --region ${AWS::Region}

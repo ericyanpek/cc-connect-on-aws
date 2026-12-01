@@ -1,5 +1,5 @@
-# Copy to /var/lib/cc-connect/.cc-connect/config.toml; owner ccconnect, mode 0600.
-# Replace every REPLACE_* value. Feishu open_ids are scoped to each App.
+# Secret-free base installed by the AMI. Leave all Feishu REPLACE_* tokens
+# intact; they are resolved only in /run/cc-connect/config.toml.
 language = "zh"
 
 [log]
@@ -50,8 +50,8 @@ type = "feishu"
 app_id = "REPLACE_CLAUDE_APP_ID"
 app_secret = "REPLACE_CLAUDE_APP_SECRET"
 allow_from = "REPLACE_CLAUDE_APP_OPEN_ID"
-allow_chat = "deny-all-groups"
-enable_feishu_card = true
+allow_chat = "REPLACE_CLAUDE_PRIVATE_CHAT_ID"
+enable_feishu_card = "REPLACE_CLAUDE_CARD"
 thread_isolation = true
 group_reply_all = false
 
@@ -91,7 +91,7 @@ type = "feishu"
 app_id = "REPLACE_CODEX_APP_ID"
 app_secret = "REPLACE_CODEX_APP_SECRET"
 allow_from = "REPLACE_CODEX_APP_OPEN_ID"
-allow_chat = "deny-all-groups"
-enable_feishu_card = true
+allow_chat = "REPLACE_CODEX_PRIVATE_CHAT_ID"
+enable_feishu_card = "REPLACE_CODEX_CARD"
 thread_isolation = true
 group_reply_all = false

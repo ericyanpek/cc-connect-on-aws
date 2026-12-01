@@ -2,7 +2,7 @@
 
 在 EC2 上运行 [cc-connect](https://github.com/chenhg5/cc-connect)，通过两个飞书机器人分别使用 Claude Code 和 Codex。本机使用已有 AWS CLI 凭证，通过 Systems Manager（SSM）部署和维护；EC2 安全组无需开放入站端口。
 
-这是个人实验项目。仓库提供 EC2 Image Builder 和 CloudFormation 模板、双机器人配置示例和运维工具。先构建固定版本的 AMI，再从同一 AMI ID 部署 EC2；飞书应用凭证和账号侧模型访问需自行准备，Bedrock 调用不需要 API key。
+这是个人实验项目。仓库提供可复用的固定版本 AMI、飞书 Secrets Manager 凭证栈和 EC2 运行栈。每个环境只需录入一次两个飞书 App Secret；其余配置由 CloudFormation 应用，Bedrock 调用不需要 API key。
 
 <table align="center">
   <tr>
@@ -19,7 +19,7 @@
 
 - 两个飞书 App 分别连接 Claude Code 和 Codex，均直连 Bedrock Runtime：Claude Code 使用 Invoke API，Codex 使用 OpenAI 兼容的 Responses API。
 - 飞书使用 WebSocket 长连接，无需向 EC2 开放入站端口或配置入站 Webhook。
-- 飞书默认仅允许指定用户私聊；授权私聊可保留 `/model` 卡片。整机运维通过 SSM。
+- 飞书 App ID、各 App 的允许用户 `open_id`、可选私聊 `chat_id` 都是 CloudFormation 参数；App Secret 只存 Secrets Manager。默认仅允许指定用户私聊，卡片按需开启。整机运维通过 SSM。
 - 服务运行在专用非 sudo 用户下，不读取桌面 Codex 状态。两个 CLI 通过 IMDSv2 获取 EC2 实例角色的临时凭证并签名请求，无需 CLI 登录或长期密钥。
 - AgentCore Web Search 默认启用，同一个本地 MCP 注册给两个机器人，沿用实例角色。无需搜索 API key、额外 Gateway 或一个自建 AgentCore Runtime。
 - 可以在移动端阅读资料、维护代码、运行工具；项目文件保存在 EC2 的工作目录中。
@@ -41,6 +41,8 @@ flowchart LR
     MCP -->|InvokeWebSearch| Search[AgentCore Web Search]
     Role[EC2 实例角色] -->|IMDSv2 临时凭证| CC
     Role -->|IMDSv2 临时凭证| MCP
+    CC -->|启动时读取两条 Secret| Secrets[AWS Secrets Manager]
+    CFN[CloudFormation 参数] --> SSM
     Local[本机 AWS CLI] --> SSM[Systems Manager]
     SSM --> Host[EC2 运维用户]
     Host -->|维护 systemd 服务| CC
@@ -64,18 +66,17 @@ AMI 用官方 `/opt/cc-connect/bin/cc-connect` 二进制，不需要编译。运
 ### 先决条件
 
 - 本机已安装 AWS CLI v2 和 Session Manager plugin，`aws sts get-caller-identity` 能确认身份。
-- EC2 子网具备访问 SSM、CloudFormation、飞书和 AWS API 的 HTTPS 出站。只有 AMI 构建需要访问软件源、npm 和 GitHub。
+- EC2 子网具备访问 SSM、CloudFormation、Secrets Manager、飞书和 AWS API 的 HTTPS 出站。只有 AMI 构建需要访问软件源、npm 和 GitHub。
 - 账号在 `BedrockRegion`（默认 `us-east-1`）可用配置中的推理 profile，且 SCP 未阻断跨区域推理。实例角色和推理权限由模板创建。
-- 已创建两个飞书应用，启用机器人和长连接事件订阅并发布版本；接入细节见 [飞书指南](https://github.com/chenhg5/cc-connect/blob/v1.5.4/docs/feishu.md)。
+- 创建两个飞书应用并启用机器人，准备各自的 App ID、App Secret 和授权用户 `open_id`。新 App 的长连接订阅可在 EC2 启动后保存并发布。
 
 ### 部署入口
 
-1. 按 [部署说明](docs/deployment.md) 构建版本化 AMI，使用输出的 `AmiId` 部署主机。已有通过验收的同区 AMI 可以直接复用。
-2. 经 SSM 编辑首启生成的配置，填入两个飞书 App 和各自的访问名单；替换模型时同时更新 IAM allowlist。
-3. 启动服务后，在两个机器人分别测试 `/whoami`、`/model`、一次模型调用和一次 AgentCore 搜索。
-4. 按 [运维说明](docs/operations.md) 维护版本、模型和 MCP；现有环境先看[迁移与安全验收](docs/security.md)。
+1. 按[部署说明](docs/deployment.md)创建两条 Secrets Manager 槽位，各录入一次 App Secret。已符合要求的两条 Secret 可直接复用。
+2. 构建或复用已验收、支持该功能的同区 AMI。用 `AmiId`、两组 App ID、Secret ARN 和 `open_id` 部署 EC2；SSM 自动配置并启动服务。
+3. 在飞书完成长连接事件订阅，再对两个机器人分别测试 `/whoami`、`/model`、一次模型调用和一次 AgentCore 搜索。后续更改白名单更新栈，轮换 Secret 只需写入新值并重启服务。
 
-CloudFormation 等待首启配置成功，但**不会启用尚未配置的机器人**。新栈默认 `EnableAgentCoreWebSearch=true`；设为 `false` 则既不注册 MCP，也不授权。`AgentCoreWebSearchRegion` 默认 `us-east-1`，可独立于 EC2 和 `BedrockRegion`。全局注册只作用于机器人服务用户，不影响桌面 Codex、交互用户或其它 EC2。
+无需登录 EC2 编辑凭证或白名单。已有环境先看[迁移说明](docs/security.md#现有主机迁移)。新栈默认 `EnableAgentCoreWebSearch=true`；设为 `false` 则既不注册 MCP，也不授权。`AgentCoreWebSearchRegion` 默认 `us-east-1`，可独立于 EC2 和 `BedrockRegion`。全局注册只作用于机器人服务用户。
 
 ### 在飞书中试用
 
@@ -103,13 +104,15 @@ hi
 
 | 文件 | 作用 |
 |---|---|
+| [feishu-secrets-stack.yaml](feishu-secrets-stack.yaml) | 创建两个可独立保留、轮换的 Secret，输出 ARN |
 | [image-builder-stack.yaml](image-builder-stack.yaml) | 构建并测试版本化私有 AMI，输出 `AmiId` |
-| [cc-connect-stack.yaml](cc-connect-stack.yaml) | 从 `AmiId` 部署 EC2、SSM/Bedrock/AgentCore 实例角色和安全组 |
+| [cc-connect-stack.yaml](cc-connect-stack.yaml) | 从 `AmiId` 部署 EC2、实例角色和 SSM 配置关联，接收飞书 ID 及 Secret ARN |
 | [image/](image/) | 镜像安装、运行配置、锁文件、AgentCore Web Search MCP 与测试 |
 | [versions.json](versions.json) | 软件版本基线与验证日期 |
-| [examples/cc-connect.example.toml](examples/cc-connect.example.toml) | 双 project、独立飞书 App、模型和访问名单示例 |
+| [examples/cc-connect.example.toml](examples/cc-connect.example.toml) | 双 project、默认模型和飞书字段占位符，不含实际值 |
 | [examples/codex.example.toml](examples/codex.example.toml) | Codex 独立 home 中的内置 Bedrock Runtime provider 和权限示例 |
 | [scripts/ssm-run.py](scripts/ssm-run.py) | 使用本机 AWS CLI 凭证提交已审阅的 SSM 脚本 |
+| [scripts/set-feishu-secret.sh](scripts/set-feishu-secret.sh) | 在本机隐藏输入，将飞书 App Secret 写入指定槽位 |
 | [scripts/inspect-host.sh](scripts/inspect-host.sh) | 只读检查版本、服务和配置摘要 |
 | [docs/deployment.md](docs/deployment.md) / [docs/operations.md](docs/operations.md) | 部署、升级、恢复、模型、MCP 和 SSM 运维 |
 | [docs/security.md](docs/security.md) | 加固边界、存量迁移、验收与剩余风险 |
@@ -121,11 +124,12 @@ hi
 
 | 路径 | 用途 |
 |---|---|
-| `/var/lib/cc-connect/.cc-connect/config.toml` | 飞书 App、访问名单、活跃 provider 与模型 |
+| `/var/lib/cc-connect/.cc-connect/config.toml` | 不含凭证的基础配置；保留飞书占位符，持久化模型默认值 |
+| `/run/cc-connect/config.toml` | 每次启动重建的临时配置，含明文，仅服务用户和 root 可读；不读取、不备份 |
 | `/var/lib/cc-connect/.cc-connect/agents/codex/config.toml` | Codex 机器人 endpoint、MCP 和权限 |
 | `/var/lib/cc-connect/.claude.json` | Claude Code 服务用户级 MCP（无需在每个项目注册） |
 | 交互用户的 `~/.codex/` | 桌面 Codex 状态，不挂载给机器人 |
-| `/etc/cc-connect/runtime.env` | 首启生成的 root 控制文件，只存 `BedrockRegion`，不含凭证 |
+| `/etc/cc-connect/runtime.env` | State Manager 写入的 root 控制文件，包含 Region、ID 和 Secret ARN，不含明文凭证 |
 | `/var/lib/cc-connect/workspaces/` | 机器人项目和调研资料 |
 
 默认 Codex 使用 `global.openai.gpt-6.2-sol`，可切换到 `global.openai.gpt-6.2-astra`；Claude 使用 `us.anthropic.claude-opus-5-5`，快速模型为 `us.anthropic.claude-haiku-4-5-20251001-v1:0`。`BedrockRegion` 是请求入口，不是模型处理地域：`global.` 可以跨全球支持区域，`us.` 限美国地理范围。
@@ -136,6 +140,7 @@ hi
 
 | 现象 | 检查与处理 |
 |---|---|
+| 工作栈卡在 `HostConfiguration` | 查 SSM Association 执行记录，确认托管节点在线及两条 Secret 已有 `AWSCURRENT` |
 | 退出 SSM 后机器人停止运行 | 确认运行的是系统服务 `sudo systemctl status cc-connect`，而不是旧的 user service |
 | Claude Code 提示 `Not logged in / Please run /login` | 检查 `CLAUDE_CODE_USE_BEDROCK=1`、服务的 `AWS_REGION` 和附加的实例角色；无需运行 `/login` |
 | 模型 API 返回 `The provided model identifier is invalid` | 检查账号、区域和 endpoint 支持的完整模型 ID；provider 的 `model` 写实际 ID，短别名用于 `/model` 切换 |
@@ -144,7 +149,7 @@ hi
 | `/model` 显示默认模型，而不是自己配置的列表 | 确认 `agent.options.provider` 指向正确 provider，并检查服务日志中的 provider 激活记录 |
 | 改了配置，实际调用的模型却没变 | 只在活跃 provider 中维护默认模型，排查重复的 `options.model`、全局模型设置及 Claude 的过时 `availableModels` |
 | Codex 机器人和其他 Codex 客户端相互影响 | 检查 `codex_home` 和服务 `CODEX_HOME` 均指向 `/var/lib/cc-connect/.cc-connect/agents/codex` |
-| 同一个人的消息在另一个机器人中被拒绝 | 分别核对两个 App 的 `allow_from`；卡片还需匹配各自私聊 Chat ID |
+| 同一个人的消息在另一个机器人中被拒绝 | 分别核对两个 App 的 `*FeishuAllowedOpenId`；卡片还需匹配各自私聊 Chat ID |
 
 完整排查及恢复步骤见 [运维说明](docs/operations.md)。
 
@@ -188,8 +193,9 @@ python3 scripts/ssm-run.py scripts/inspect-host.sh --region us-east-1 --stack cc
 
 # 本地校验，需要 Python 3.11+、cfn-lint、ShellCheck 和 Node.js 22
 python3 -m unittest discover -s tests -v
-cfn-lint cc-connect-stack.yaml image-builder-stack.yaml
-shellcheck scripts/inspect-host.sh image/*.sh
+python3 -I image/feishu-preflight.test.py
+cfn-lint cc-connect-stack.yaml feishu-secrets-stack.yaml image-builder-stack.yaml
+shellcheck scripts/*.sh image/*.sh
 npm --prefix image ci --ignore-scripts --no-audit --no-fund
 npm --prefix image test
 ```
@@ -200,7 +206,7 @@ SSM 执行器会输出 command ID、状态和脚本结果。提交的脚本及�
 
 ## 费用
 
-费用来自 EC2、EBS、模型/搜索调用和网络资源，构建还会使用临时 EC2 和 AMI 快照。当前模板默认 `m8i.2xlarge`、50 GiB gp3，应按所选实例、区域和实际用量计算。
+费用来自 EC2、EBS、两条 Secrets Manager Secret、模型/搜索调用和网络资源，构建还会使用临时 EC2 和 AMI 快照。当前模板默认 `m8i.2xlarge`、50 GiB gp3，应按所选实例、区域和实际用量计算。删除栈不自动删除保留的 Secret。
 
 不用时可停止实例；EBS、保留的公网 IPv4 地址等资源仍可能产生费用。删除实例前，先将项目与会话备份到实例之外。
 

@@ -2,8 +2,8 @@
 import json
 from pathlib import Path
 import re
+import runpy
 import subprocess
-import sys
 import tempfile
 import tomllib
 import unittest
@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TEMPLATE = ROOT / "cc-connect-stack.yaml"
 IMAGE = ROOT / "image"
 UNIT = IMAGE / "cc-connect.service"
+PREFLIGHT = runpy.run_path(str(IMAGE / "cc-connect-preflight.py"))
 
 
 def read_template():
@@ -73,7 +74,7 @@ class ConfigurationTests(unittest.TestCase):
             self.assertNotIn("admin_from", project)
             for platform in project["platforms"]:
                 users.append(platform["options"]["allow_from"])
-                self.assertEqual(platform["options"]["allow_chat"], "deny-all-groups")
+                self.assertRegex(platform["options"]["allow_chat"], r"^REPLACE_\w+_PRIVATE_CHAT_ID$")
                 self.assertFalse(platform["options"]["group_reply_all"])
             if agent["type"] == "codex":
                 self.assertEqual(options["provider"], codex["model_provider"])
@@ -161,7 +162,9 @@ class ConfigurationTests(unittest.TestCase):
         self.assertLess(len(userdata.encode()), 2048)
         self.assertEqual(resources["Instance"]["CreationPolicy"]["ResourceSignal"]["Count"], 1)
         self.assertIn("/opt/aws/bin/cfn-signal", userdata)
-        self.assertIn("/opt/cc-connect/libexec/configure-host", userdata)
+        self.assertIn("/opt/cc-connect/libexec/feishu-secrets-v1", userdata)
+        self.assertNotIn("BedrockRegion", userdata)
+        self.assertNotIn("FeishuAppSecret", userdata)
         self.assertNotRegex(userdata, r"\b(?:dnf|npm|curl|wget|pip)\b")
         self.assertNotIn("systemctl start", userdata)
         result = subprocess.run(["/bin/bash", "-n"], input=userdata, text=True,
@@ -174,6 +177,9 @@ class ConfigurationTests(unittest.TestCase):
             "ProtectHome=yes",
             "ProtectSystem=strict",
             "IPAddressDeny=fd00:ec2::254/128",
+            "RuntimeDirectory=cc-connect",
+            "RuntimeDirectoryMode=0700",
+            "ExecStart=/opt/cc-connect/bin/cc-connect --config /run/cc-connect/config.toml",
             "EnvironmentFile=/etc/cc-connect/runtime.env",
             'Environment="AWS_CONFIG_FILE=/dev/null" "AWS_SHARED_CREDENTIALS_FILE=/dev/null"',
             'Environment="AWS_EC2_METADATA_V1_DISABLED=true"',
@@ -197,7 +203,6 @@ class ConfigurationTests(unittest.TestCase):
         self.assertNotIn("/etc/profile.d", userdata)
 
     def test_preflight_fails_closed_without_echoing_secrets(self):
-        preflight = str(IMAGE / "cc-connect-preflight.py")
         cc_example = (ROOT / "examples/cc-connect.example.toml").read_text()
         codex_example = (ROOT / "examples/codex.example.toml").read_text()
         with tempfile.TemporaryDirectory() as temp:
@@ -213,62 +218,65 @@ class ConfigurationTests(unittest.TestCase):
                 "CODEX_APP_ID": "cli_fixture_codex",
                 "CLAUDE_APP_SECRET": "FAKE_CLAUDE_SECRET_NOT_FOR_OUTPUT",
                 "CODEX_APP_SECRET": "FAKE_CODEX_SECRET_NOT_FOR_OUTPUT",
+                "CLAUDE_PRIVATE_CHAT_ID": "deny-all-groups",
+                "CODEX_PRIVATE_CHAT_ID": "deny-all-groups",
             }
             for name, value in fixtures.items():
                 config = config.replace(f"REPLACE_{name}", value)
-            env = {"HOME": temp, "AWS_REGION": "us-east-1"}
+            config = re.sub(r'"REPLACE_(CLAUDE|CODEX)_CARD"', "false", config)
             no_disabled = re.sub(r'^disabled_commands = .*$', '', config, count=1, flags=re.M)
             cases = (
-                ("private chat", config, codex_example, env, True),
-                ("card on a specific chat", config.replace("deny-all-groups", "oc_fixture"),
-                 codex_example, env, True),
+                ("private chat", config, codex_example, True),
+                ("card on a specific chat", config.replace("deny-all-groups", "oc_fixture")
+                 .replace("enable_feishu_card = false", "enable_feishu_card = true"),
+                 codex_example, True),
                 ("missing user allowlist", config.replace('allow_from = "ou_fixture_claude"', ''),
-                 codex_example, env, False),
+                 codex_example, False),
                 ("open user allowlist", config.replace("ou_fixture_claude", "*"),
-                 codex_example, env, False),
+                 codex_example, False),
                 ("open chat allowlist", config.replace("deny-all-groups", "*"),
-                 codex_example, env, False),
+                 codex_example, False),
                 ("Codex full access", config.replace('mode = "auto-edit"', 'mode = "yolo"'),
-                 codex_example, env, False),
+                 codex_example, False),
                 ("Claude skips permissions", config.replace('mode = "default"', 'mode = "yolo"'),
-                 codex_example, env, False),
+                 codex_example, False),
                 ("Claude bearer override", config.replace(
                     'CLAUDE_CODE_USE_BEDROCK = "1",',
                     'CLAUDE_CODE_USE_BEDROCK = "1", AWS_BEARER_TOKEN_BEDROCK = "NOT_FOR_OUTPUT",'),
-                 codex_example, env, False),
+                 codex_example, False),
                 ("Claude custom endpoint", config.replace('name = "bedrock"',
                     'name = "bedrock"\nbase_url = "https://example.invalid"'),
-                 codex_example, env, False),
+                 codex_example, False),
                 ("Claude per-agent endpoint", config.replace('name = "bedrock"',
                     'name = "bedrock"\nendpoints = { claudecode = "https://example.invalid" }'),
-                 codex_example, env, False),
+                 codex_example, False),
                 ("old Mantle provider", config.replace("amazon-bedrock-runtime", "bedrock-mantle"),
-                 codex_example.replace("amazon-bedrock-runtime", "bedrock-mantle"), env, False),
+                 codex_example.replace("amazon-bedrock-runtime", "bedrock-mantle"), False),
                 ("Codex custom provider", config, codex_example +
-                 '\n[model_providers.relay]\nenv_key = "OPENAI_API_KEY"\n', env, False),
+                 '\n[model_providers.relay]\nenv_key = "OPENAI_API_KEY"\n', False),
                 ("Codex profile override", config, codex_example +
-                 '\n[model_providers.amazon-bedrock-runtime.aws]\nprofile = "unintended"\n', env, False),
+                 '\n[model_providers.amazon-bedrock-runtime.aws]\nprofile = "unintended"\n', False),
                 ("Feishu webhook", config.replace('app_id = "cli_fixture_claude"',
                  'app_id = "cli_fixture_claude"\nencrypt_key = "fixture"'),
-                 codex_example, env, False),
-                ("unsafe commands", no_disabled, codex_example, env, False),
+                 codex_example, False),
+                ("Feishu alternate domain", config.replace('app_id = "cli_fixture_claude"',
+                 'app_id = "cli_fixture_claude"\ndomain = "https://example.invalid"'),
+                 codex_example, False),
+                ("unsafe commands", no_disabled, codex_example, False),
             )
-            for label, value, agent, child_env, allowed in cases:
+            check = PREFLIGHT["validate"]
+            for label, value, agent, allowed in cases:
                 with self.subTest(label=label):
-                    (root / "config.toml").write_text(value)
-                    (codex_home / "config.toml").write_text(agent)
-                    result = subprocess.run([sys.executable, "-I", preflight],
-                                            capture_output=True, text=True, env=child_env)
-                    self.assertEqual(result.returncode == 0, allowed, result.stderr)
-                    self.assertNotIn("NOT_FOR_OUTPUT", result.stdout + result.stderr)
-            (root / "config.toml").write_text(config)
-            (codex_home / "config.toml").write_text(codex_example)
+                    if allowed:
+                        check(tomllib.loads(value), tomllib.loads(agent), root)
+                    else:
+                        with self.assertRaises(PREFLIGHT["PreflightError"]) as cm:
+                            check(tomllib.loads(value), tomllib.loads(agent), root)
+                        self.assertNotIn("NOT_FOR_OUTPUT", str(cm.exception))
             (codex_home / ".env").write_text("AWS_BEARER_TOKEN_BEDROCK=NOT_FOR_OUTPUT\n")
-            result = subprocess.run([sys.executable, "-I", preflight],
-                                    capture_output=True, text=True, env=env)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("Codex .env is not used", result.stderr)
-            self.assertNotIn("NOT_FOR_OUTPUT", result.stdout + result.stderr)
+            with self.assertRaisesRegex(PREFLIGHT["PreflightError"], "Codex .env is not used") as cm:
+                check(tomllib.loads(config), tomllib.loads(codex_example), root)
+            self.assertNotIn("NOT_FOR_OUTPUT", str(cm.exception))
 
     def test_legacy_scripts_exit_before_side_effects(self):
         scripts = list((ROOT / "legacy").glob("*.sh"))

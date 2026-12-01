@@ -50,7 +50,9 @@ test -x "$prefix/node_modules/.bin/codex"
 install -m 0755 "$source_dir/cc-connect-agentcore-mcp.sh" "$prefix/bin/cc-connect-agentcore-mcp"
 install -m 0755 "$source_dir/configure-host.sh" "$prefix/libexec/configure-host"
 install -m 0755 "$source_dir/smoke-test.sh" "$prefix/libexec/smoke-test"
-install -m 0644 "$source_dir/configure-agents.py" "$source_dir/cc-connect-preflight.py" "$prefix/libexec/"
+install -m 0644 "$source_dir/configure-agents.py" "$source_dir/cc-connect-preflight.py" \
+  "$source_dir/feishu-preflight.test.py" "$prefix/libexec/"
+printf '1\n' >"$prefix/libexec/feishu-secrets-v1"
 install -m 0644 "$source_dir/web-search.mjs" "$source_dir/web-search.test.mjs" \
   "$source_dir/probe-web-search.mjs" "$prefix/"
 install -m 0644 "$bundle_dir/examples/cc-connect.example.toml" "$bundle_dir/examples/codex.example.toml" \

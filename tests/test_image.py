@@ -60,6 +60,7 @@ class ImageTests(unittest.TestCase):
             "Condition": {"StringEquals": {"s3:ResourceAccount": {"Ref": "AWS::AccountId"}}},
         }])
         self.assertNotIn("bedrock", json.dumps(role).lower())
+        self.assertNotIn("secretsmanager", json.dumps(role).lower())
         self.assertEqual(resources["BuildProfile"]["Properties"]["Roles"], [{"Ref": "BuildRole"}])
         infra = resources["BuildInfrastructure"]["Properties"]
         self.assertEqual(infra["InstanceProfileName"], {"Ref": "BuildProfile"})
@@ -87,29 +88,79 @@ class ImageTests(unittest.TestCase):
         self.assertTrue(resources["Image"]["Properties"]["ImageTestsConfiguration"]["ImageTestsEnabled"])
         self.assertEqual(template["Outputs"]["AmiId"]["Value"], {"Fn::GetAtt": ["Image", "ImageId"]})
 
-    def test_first_boot_signals_configuration_success_or_failure(self):
+    def test_feishu_secrets_stay_out_of_the_ami_and_deployment_parameters(self):
+        slots, errors = decode(str(ROOT / "feishu-secrets-stack.yaml"))
+        self.assertFalse(errors)
+        self.assertNotIn("Parameters", slots)
+        for agent in ("Claude", "Codex"):
+            resource = f"{agent}AppSecret"
+            secret = slots["Resources"][resource]
+            self.assertEqual(secret["Type"], "AWS::SecretsManager::Secret")
+            self.assertEqual(secret["DeletionPolicy"], "Retain")
+            self.assertEqual(secret["UpdateReplacePolicy"], "Retain")
+            self.assertFalse({"SecretString", "GenerateSecretString", "KmsKeyId"} & secret["Properties"].keys())
+            self.assertEqual(slots["Outputs"][f"{agent}FeishuAppSecretArn"]["Value"], {"Ref": resource})
+
+        template, errors = decode(str(ROOT / "cc-connect-stack.yaml"))
+        self.assertFalse(errors)
+        resources, params = template["Resources"], template["Parameters"]
+        grant, = (p["PolicyDocument"]["Statement"][0]
+                  for p in resources["InstanceRole"]["Properties"]["Policies"]
+                  if p["PolicyName"] == "ReadFeishuAppSecrets")
+        self.assertEqual(grant, {
+            "Effect": "Allow",
+            "Action": "secretsmanager:GetSecretValue",
+            "Resource": [{"Ref": f"{a}FeishuAppSecretArn"} for a in ("Claude", "Codex")],
+            "Condition": {"StringEquals": {
+                "aws:ResourceAccount": {"Ref": "AWS::AccountId"},
+                "aws:RequestedRegion": {"Ref": "AWS::Region"},
+                "secretsmanager:VersionStage": "AWSCURRENT",
+            }},
+        })
+        association = resources["HostConfiguration"]["Properties"]
+        self.assertEqual(association["Name"], "AWS-RunShellScript")
+        self.assertEqual(association["Targets"], [{"Key": "InstanceIds", "Values": [{"Ref": "Instance"}]}])
+        self.assertGreaterEqual(association["WaitForSuccessTimeoutSeconds"], 300)
+        self.assertNotIn("ScheduleExpression", association)
+        command = association["Parameters"]["commands"][0]["Fn::Sub"]
+        for agent in ("Claude", "Codex"):
+            self.assertNotIn(f"{agent}FeishuAppSecret", params)
+            for suffix, example in (("AppId", "cli_test_app"), ("AllowedOpenId", "ou_test"),
+                                    ("PrivateChatId", "oc_test")):
+                name = f"{agent}Feishu{suffix}"
+                self.assertIn("${" + name + "}", command)
+                pattern = params[name]["AllowedPattern"]
+                self.assertIsNotNone(re.fullmatch(pattern, example))
+                self.assertIsNone(re.fullmatch(pattern, "*"))
+                self.assertIsNone(re.fullmatch(pattern, example + "'\n"))
+            self.assertEqual(params[f"{agent}FeishuPrivateChatId"]["Default"], "")
+            self.assertIn("${" + f"{agent}FeishuAppSecretArn" + "}", command)
+        self.assertNotIn("{{resolve:", command)
+        self.assertNotIn("get-secret-value", command)
+        self.assertNotIn("secretsmanager:", str(template["Outputs"]))
+        parsed = subprocess.run(["/bin/bash", "-n"], input=command, text=True, capture_output=True)
+        self.assertEqual(parsed.returncode, 0, parsed.stderr)
+
+    def test_first_boot_signals_ami_contract_success_or_failure(self):
         template, _ = decode(str(ROOT / "cc-connect-stack.yaml"))
         instance = template["Resources"]["Instance"]["Properties"]
         source = instance["UserData"]["Fn::Base64"]["Fn::Sub"]
         with TemporaryDirectory() as name:
             tmp = Path(name)
             signal = tmp / "signal"
-            config = tmp / "configure"
+            marker = tmp / "feishu-secrets-v1"
             status = tmp / "status"
             signal.write_text(f'#!/bin/bash\nprintf "%s\\n" "$@" >"{status}"\n')
             signal.chmod(0o755)
             rendered = source.replace("/opt/aws/bin/cfn-signal", str(signal))
-            rendered = rendered.replace("/opt/cc-connect/libexec/configure-host", str(config))
+            rendered = rendered.replace("/opt/cc-connect/libexec/feishu-secrets-v1", str(marker))
             rendered = rendered.replace("/var/log/cc-connect-userdata.log", str(tmp / "cloud-init.log"))
-            values = {"AWS::StackName": "test-stack", "AWS::Region": "us-east-1",
-                      "BedrockRegion": "us-east-1", "EnableAgentCoreWebSearch": "false",
-                      "AgentCoreWebSearchRegion": "us-west-2"}
+            values = {"AWS::StackName": "test-stack", "AWS::Region": "us-east-1"}
             rendered = re.sub(r"\$\{([^}]+)\}", lambda m: values[m[1]], rendered)
-            for exit_code in (0, 2):
+            for exit_code in (1, 0):
                 with self.subTest(exit_code=exit_code):
-                    config.write_text(
-                        f'#!/bin/bash\n[[ "$*" == "us-east-1 false us-west-2" ]] || exit 91\nexit {exit_code}\n')
-                    config.chmod(0o755)
+                    if exit_code == 0:
+                        marker.touch()
                     result = subprocess.run(["/bin/bash"], input=rendered, text=True, capture_output=True)
                     self.assertEqual(result.returncode, exit_code, result.stderr)
                     self.assertEqual(status.read_text().splitlines(),

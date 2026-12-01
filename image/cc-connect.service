@@ -6,19 +6,22 @@ StartLimitIntervalSec=300
 StartLimitBurst=5
 
 [Service]
-Type=simple
+Type=exec
 User=ccconnect
 Group=ccconnect
 UMask=0077
+LimitCORE=0
 StateDirectory=cc-connect
 StateDirectoryMode=0700
+RuntimeDirectory=cc-connect
+RuntimeDirectoryMode=0700
 WorkingDirectory=/var/lib/cc-connect
 ExecStartPre=/usr/bin/python3.12 -I /opt/cc-connect/libexec/cc-connect-preflight.py
-ExecStart=/opt/cc-connect/bin/cc-connect --config /var/lib/cc-connect/.cc-connect/config.toml
+ExecStart=/opt/cc-connect/bin/cc-connect --config /run/cc-connect/config.toml
 Environment="HOME=/var/lib/cc-connect"
 Environment="PATH=/opt/cc-connect/bin:/opt/cc-connect/node_modules/.bin:/usr/local/bin:/usr/bin:/bin"
 Environment="CODEX_HOME=/var/lib/cc-connect/.cc-connect/agents/codex"
-# Root-owned file set at deployment; holds Region settings only.
+# Root-owned file set by State Manager; only Regions, IDs and secret ARNs.
 EnvironmentFile=/etc/cc-connect/runtime.env
 Environment="AWS_CONFIG_FILE=/dev/null" "AWS_SHARED_CREDENTIALS_FILE=/dev/null"
 Environment="AWS_EC2_METADATA_V1_DISABLED=true"
@@ -44,6 +47,7 @@ IPAddressDeny=fd00:ec2::254/128
 Restart=on-failure
 RestartSec=5
 KillMode=control-group
+TimeoutStartSec=90
 TimeoutStopSec=45
 
 [Install]

@@ -8,6 +8,7 @@ test -x /opt/aws/bin/cfn-signal
 test -x /usr/bin/aws
 test -x /usr/bin/node-22
 test -x /usr/bin/npm-22
+test -r "$prefix/libexec/feishu-secrets-v1"
 systemd-analyze verify "$unit"
 [[ $(stat -c '%U:%G' "$prefix" "$unit" | sort -u) == root:root ]]
 [[ -z $(find "$prefix" -xdev ! -type l \( -perm /6022 -o ! -user root \) -print -quit) ]]
@@ -41,5 +42,6 @@ node_major=$(jq -er '.node_major' "$versions")
 as_bot python3.12 -I "$prefix/libexec/configure-agents.py" true us-east-1
 as_bot timeout 30 codex mcp get agentcore-web-search
 as_bot timeout 30 claude mcp get agentcore-web-search
+as_bot python3.12 -I "$prefix/libexec/feishu-preflight.test.py"
 as_bot node-22 --test "$prefix/web-search.test.mjs"
-echo 'Baked cc-connect image passed CLI and offline Web Search MCP smoke tests.'
+echo 'Baked cc-connect image passed CLI and offline Feishu / Web Search MCP smoke tests.'
